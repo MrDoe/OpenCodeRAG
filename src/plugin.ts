@@ -764,6 +764,12 @@ type CreateRagHooksOptions = {
   descriptionProvider?: DescriptionProvider;
   /** Durable-state synchronizer (ClickHouse); used to flush quirk writes. */
   stateSync?: StateSync;
+  /**
+   * OpenCode SDK client (`input.client`), used for best-effort TUI toasts that
+   * make quirk / tool-gotcha injections visible in the session. Optional:
+   * headless, MCP and test contexts have no client.
+   */
+  client?: PluginInput["client"];
 };
 
 /**
@@ -1048,6 +1054,27 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
     const quirks = await listToolErrorQuirks(deps);
     toolGotchaCache.set(key, { quirks, fetchedAt: now });
     return quirks;
+  }
+
+  /**
+   * Best-effort TUI toast so the user can SEE what the plugin injects into the
+   * system prompt. Never throws and never blocks the request path: `client` is
+   * absent in headless/MCP/test contexts, and the TUI may be closed — both are
+   * silent no-ops. Fire-and-forget: the HTTP call is not awaited.
+   */
+  function toastInjection(message: string): void {
+    try {
+      const tui = options.client?.tui;
+      if (!tui?.showToast) return;
+      void Promise.resolve(
+        tui.showToast({
+          body: { title: "OpenCodeRAG", message, variant: "info" },
+          query: { directory: options.worktree },
+        }),
+      ).catch(() => {});
+    } catch {
+      // best-effort visibility — a toast must never break a request
+    }
   }
 
   const retrievalTool = tool({
@@ -1849,6 +1876,15 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
               };
               if (gotchaSessionId !== undefined) {
                 boundedSet(sessionToolGotchaBlocks, gotchaSessionId, frozen, MAX_SESSION_MAP_SIZE);
+                // Visibility: toast ONCE when this session's frozen block is
+                // first computed (the block is frozen per session, so this
+                // fires a single time). Guarded on sessionID so a request
+                // without one cannot spam a toast on every turn.
+                if (frozen.block.length > 0) {
+                  toastInjection(
+                    `Injected ${frozen.tools.length} known tool gotcha(s) into the system prompt: ${frozen.tools.join(", ")}`,
+                  );
+                }
               }
             }
             if (frozen.block.length > 0) {
@@ -1925,6 +1961,9 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
             if (pending) {
               if (Date.now() - pending.ts < TOOL_ERROR_PENDING_TTL_MS) {
                 output.system.unshift(pending.block);
+                // Visibility: the user sees that quirk memory was recalled for
+                // the failure that just happened (once per flushed block).
+                toastInjection("Recalled quirk memory for the failed tool call and injected it into the system prompt.");
               }
               sessionPendingToolErrorQuirk.delete(sessionId);
             }
@@ -2800,6 +2839,7 @@ export const ragPlugin: Plugin = async (
     keywordIndex,
     descriptionProvider,
     stateSync,
+    client: input.client,
   });
 
   setupPhase("hooks", "end");

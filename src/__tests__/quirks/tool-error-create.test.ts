@@ -69,6 +69,27 @@ describe("tool-error-create", () => {
       assert.ok(content.length <= TOOL_ERROR_CREATE_DEFAULTS.maxContentChars);
       assert.doesNotMatch(content, /\n/);
     });
+
+    it("appends a deterministic fix hint after the cause", () => {
+      const content = buildToolErrorQuirkContent(WRITE_ERROR);
+      assert.match(content, /Fix: /);
+      assert.match(content, /tool catalog/);
+    });
+
+    it("keeps the fix hint for the longest cause within the content cap", () => {
+      const content = buildToolErrorQuirkContent({
+        tool: "question",
+        error: 'Invalid arguments for tool "question": - questions: Expected array (schema mismatch)',
+      });
+      assert.match(content, /Fix: /);
+      assert.match(content, /JSON structures/);
+      assert.ok(content.length <= TOOL_ERROR_CREATE_DEFAULTS.maxContentChars);
+    });
+
+    it("adds no fix hint when the error is unclassified", () => {
+      const content = buildToolErrorQuirkContent({ tool: "t", error: "something entirely unexpected happened" });
+      assert.doesNotMatch(content, /Fix: /);
+    });
   });
 
   describe("isWorthRecordingToolError", () => {
