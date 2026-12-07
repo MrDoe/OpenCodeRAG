@@ -65,8 +65,9 @@ export interface SetupOptions extends WizardFlags {
   /** Set to `false` by `--no-index`: do not offer to build the index. */
   index?: boolean;
   /**
-   * Set to `false` by `--no-ui`: do not open the web UI Configuration page
-   * when an interactive setup finishes.
+   * Deprecated no-op, kept for CLI compatibility: the web UI is never opened
+   * automatically when an interactive setup finishes — setup always returns
+   * to the CLI. Set by `--no-ui`.
    */
   ui?: boolean;
 }

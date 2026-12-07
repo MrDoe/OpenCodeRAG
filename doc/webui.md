@@ -34,7 +34,7 @@ services:
     command: ["opencode-rag", "ui", "-a", "0.0.0.0"]
 ```
 
-`opencode-rag setup` reuses the same server: a successful interactive run opens the **Configuration** view directly (`…/?token=…#config`) and keeps the server running until you press `Ctrl+C`. The launch is skipped with `--no-ui`, with `--yes`, and in non-interactive terminals.
+`opencode-rag setup` never opens the UI automatically — setup always returns to the CLI. Open the dashboard yourself with `opencode-rag ui`; the Configuration view is the `#config` hash route.
 
 ## Configuration
 
