@@ -88,6 +88,53 @@ describe("v1ToolToV2", () => {
     const result = await t.execute({}, { sessionID: "ses_x" });
     assert.equal(result.content, "Tool executor unavailable");
   });
+
+  it("strips undefined metadata keys — strict-JSON-safe at the boundary", async () => {
+    // The host validates persisted ToolState metadata as an index signature
+    // of string -> JSON value; an `undefined` at an existing key fails the
+    // decode ("Failed to drain Session", pointer ["metadata"]["<key>"]) and
+    // the result never reaches the client. Reproduced live 2026-12-08:
+    // add_quirk without quirkType wrote metadata.quirkType = undefined.
+    const t = v1ToolToV2(
+      "demo",
+      {
+        execute: async () => ({
+          output: "ok",
+          metadata: { tool: "add_quirk", quirkType: undefined, filePath: undefined, keep: 1 },
+        }),
+      },
+      false,
+    );
+    const result = await t.execute({}, { sessionID: "ses_x" });
+    const meta = (result.metadata ?? {}) as Record<string, unknown>;
+    assert.equal(meta.keep, 1);
+    assert.ok(!("quirkType" in meta), "undefined key must be dropped");
+    assert.ok(!("filePath" in meta), "undefined key must be dropped");
+    assert.deepEqual(JSON.parse(JSON.stringify(meta)), meta, "must round-trip strict JSON unchanged");
+  });
+
+  it("cleans nested metadata objects and nulls array holes (make_decision answers)", async () => {
+    // A top-level filter alone is not enough: make_decision echoes
+    // DecisionAnswer[] whose answer fields are all optional.
+    const t = v1ToolToV2(
+      "demo",
+      {
+        execute: async () => ({
+          output: "ok",
+          metadata: {
+            answers: [{ id: "q1", type: "choice", choice: "a", noul: undefined, confidence: 0.9 }],
+            holes: [1, undefined, 2],
+          },
+        }),
+      },
+      false,
+    );
+    const result = await t.execute({}, { sessionID: "ses_x" });
+    const answers = (result.metadata?.answers ?? []) as Record<string, unknown>[];
+    assert.equal(answers[0]?.choice, "a");
+    assert.ok(!("noul" in (answers[0] ?? {})), "nested undefined key must be dropped");
+    assert.deepEqual(result.metadata?.holes, [1, null, 2]);
+  });
 });
 
 describe("registerRagPluginV2 (resilience)", () => {

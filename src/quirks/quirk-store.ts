@@ -268,7 +268,11 @@ export async function addQuirk(deps: QuirkStoreDeps, input: QuirkInput): Promise
   const quirk: Quirk = {
     id,
     content: input.content,
-    quirkType: input.quirkType,
+    // Default the label: the add_quirk display already renders "general" for
+    // an omitted type, and a typed quirk keeps the recall badge and the
+    // tool-result metadata echo consistent. Legacy typeless quirks from
+    // quirks.jsonl are NOT rewritten by updateQuirk (preservation wins).
+    quirkType: input.quirkType ?? "general",
     tags: input.tags ?? [],
     confidence,
     lastObserved,

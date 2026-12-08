@@ -65,6 +65,19 @@ describe("quirk-store", () => {
     assert.equal(results[0]!.chunk.metadata.quirkType, "gotcha");
   });
 
+  it("defaults an omitted quirkType to general (typed at creation)", async () => {
+    // A typeless quirk echoed `quirkType: undefined` into the add_quirk tool
+    // result metadata — that fails the host's strict-JSON ToolState decode
+    // (Failed to drain Session, result lost). Normalizing at creation keeps
+    // stored data, recall badge and metadata echo consistent.
+    const q = await addQuirk(deps, { content: "a quirk added without an explicit type" });
+    assert.equal(q.quirkType, "general");
+
+    // updateQuirk with a partial patch must PRESERVE the type, not clear it.
+    const updated = await updateQuirk(deps, q.id, { content: "same quirk, corrected text" });
+    assert.equal(updated.quirkType, "general");
+  });
+
   it("filters out code chunks (non-quirk)", async () => {
     // Add a normal code chunk
     await store.addChunks([{

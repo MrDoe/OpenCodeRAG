@@ -338,9 +338,44 @@ export function zodShapeToJsonSchema(shape: Record<string, unknown>): Record<str
 }
 
 /**
+ * Recursively strip values the OpenCode V2 host cannot persist in a tool
+ * result's `metadata`: the schema validates it as an index signature of
+ * `string -> JSON value`, so an `undefined` (or function/symbol/bigint)
+ * anywhere — top level OR nested — fails the decode with
+ * `Schema validation failed ... InvalidType` at pointer
+ * `["metadata"][<key>]`, aborts the session drain, and the tool result
+ * never reaches the client (measured live 2026-12-08: `add_quirk` without
+ * `quirkType`, `get_file_skeleton`/`read` with `filePath` absent).
+ * Mirrors `JSON.stringify` semantics exactly — object keys with such
+ * values are dropped, array holes become `null` (indices preserved) — so
+ * sanitized metadata round-trips through strict JSON unchanged. Metadata
+ * is plain data by convention (string/number/boolean/array/object), so
+ * no cycle guard. Exported for tests.
+ */
+export function jsonSafeMetadata<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((v) => (isJsonUnsafe(v) ? null : jsonSafeMetadata(v))) as unknown as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (isJsonUnsafe(v)) continue;
+      out[key] = jsonSafeMetadata(v);
+    }
+    return out as unknown as T;
+  }
+  return value;
+}
+
+function isJsonUnsafe(v: unknown): boolean {
+  return v === undefined || typeof v === "function" || typeof v === "symbol" || typeof v === "bigint";
+}
+
+/**
  * Convert a V1 tool definition (from `@opencode-ai/plugin/tool`) into a V2
  * tool definition. V1 executors return `{ title, output, metadata }`; V2
- * results carry `content`/`output`/`metadata`.
+ * results carry `content`/`output`/`metadata`. The metadata additionally
+ * passes `jsonSafeMetadata`, so what reaches the host is strict-JSON-safe.
  *
  * @param codemode - When false (default) the tool is exposed directly to the
  *   agent; when true it is only reachable through the Code Mode `execute`
@@ -363,7 +398,11 @@ export function v1ToolToV2(name: string, def: {
 }, codemode: boolean): V2Tool {
   const v1Result = (result: unknown): { content?: string; output?: unknown; metadata?: Record<string, unknown> } => {
     const r = result as { title?: string; output?: string; metadata?: Record<string, unknown> } | undefined;
-    const metadata = { ...(r?.metadata ?? {}) };
+    // The host's ToolState decode rejects `undefined` at any metadata key
+    // (top-level or nested) and aborts the session drain — guard the
+    // boundary once here so every V1 tool (incl. the read override) is
+    // covered regardless of what its executor returns. See jsonSafeMetadata.
+    const metadata = jsonSafeMetadata({ ...(r?.metadata ?? {}) });
     if (typeof r?.title === "string" && r.title.length > 0) metadata.title = r.title;
     return {
       content: typeof r?.output === "string" ? r.output : "",
