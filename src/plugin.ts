@@ -20,7 +20,7 @@ import { optimizeContext, DEFAULT_CONTEXT_OPTIMIZATION } from "./retriever/conte
 import { loadChunkersFromConfig } from "./chunker/loader.js";
 import { appendDebugLog } from "./core/fileLogger.js";
 import { loadRuntimeOverrides, applyRuntimeOverrides } from "./core/runtime-overrides.js";
-import { createBackgroundIndexer } from "./watcher.js";
+import { createBackgroundIndexer, createSessionIdleTracker, type SessionIdleTracker } from "./watcher.js";
 import { createRagReadTool } from "./opencode/create-read-tool.js";
 import {
   createFileSkeletonTool,
@@ -44,7 +44,8 @@ import { countTokens } from "./eval/token-counter.js";
 import { checkForUpdate, getCurrentVersion, installLatestUpdate, type UpdateInfo } from "./core/version-check.js";
 import { loadAutoUpdateState, saveAutoUpdateState, shouldAttemptInstall } from "./core/auto-update-state.js";
 import { destroyAllPooledConnections } from "./embedder/http.js";
-import { listQuirks, lintQuirks, recallQuirks, reconcileQuirks, addQuirk, listToolErrorQuirks, type QuirkStoreDeps } from "./quirks/quirk-store.js";
+import { listQuirks, lintQuirks, recallQuirks, reconcileQuirks, addQuirk, listToolErrorQuirks, sanitizeQuirks, formatSanitizeFindings, type QuirkStoreDeps } from "./quirks/quirk-store.js";
+import { createAutoSanitizeRunner, readSanitizeStatus, formatSanitizeStatusLine, collectSanitizeEvidence } from "./quirks/auto-sanitize.js";
 import type { Quirk } from "./quirks/types.js";
 import { autoCaptureQuirks, type CaptureExchange } from "./quirks/auto-capture.js";
 import {
@@ -770,6 +771,13 @@ type CreateRagHooksOptions = {
    * headless, MCP and test contexts have no client.
    */
   client?: PluginInput["client"];
+  /**
+   * Session idle tracker shared with the background watcher (created by
+   * `ragPlugin`). The `event()` hook feeds it; the idle gate and the
+   * auto-sanitize schedule read it. Optional: standalone/test hook factories
+   * have no watcher to feed.
+   */
+  sessionIdle?: SessionIdleTracker;
 };
 
 /**
@@ -1600,6 +1608,19 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
     async event({ event }) {
       sessionLogger.onEvent(event as Parameters<typeof sessionLogger.onEvent>[0]);
 
+      // Idle tracking: ANY `session.*` event means some session is working —
+      // the watcher's idle gate and the auto-sanitize schedule derive the
+      // whole notion of "idle" from the tracker's timestamp. Shared with the
+      // background watcher; standalone hook factories (tests, MCP) have none.
+      try {
+        const evType = (event as Record<string, unknown>).type;
+        if (typeof evType === "string" && evType.startsWith("session.")) {
+          options.sessionIdle?.noteActivity();
+        }
+      } catch {
+        // Non-critical — must never throw
+      }
+
       // Session-level errors (a failed model call, a provider error) are
       // reported on the event stream, not as tool errors, so the tool-error
       // path never saw them. Intercept them here so the same
@@ -2293,6 +2314,46 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
               }
               lines.push("", "Fix the issues and consider updating or removing the flagged quirks.");
             }
+          } else if (arg === "sanitize" || arg.startsWith("sanitize ")) {
+            const sub = arg.slice("sanitize".length).trim();
+            const applyReq = sub === "apply";
+            if (sub.length > 0 && !applyReq) {
+              lines.push("## Quirk Sanitize", "", "Usage: `/quirk sanitize` (dry-run preview) or `/quirk sanitize apply` (mutate deterministic findings).");
+            } else {
+              // Cold path: thresholds and the apply gate come from a FRESH disk
+              // read so a just-edited config (or TUI toggle) wins immediately.
+              const fresh = slashCommandConfig();
+              const san = fresh.memory?.sanitize;
+              const deps: QuirkStoreDeps = { embedder, store, keywordIndex: keywordIndex, cfg: fresh, storePath: options.storePath, flushState };
+              if (applyReq && san?.enabled === false) {
+                lines.push(
+                  "## Quirk Sanitize",
+                  "",
+                  "`memory.sanitize.enabled` is `false` — apply is disabled. The dry-run preview still works.",
+                );
+              } else {
+                try {
+                  const quirksPre = await listQuirks(deps);
+                  const evidence = collectSanitizeEvidence(options.worktree, quirksPre, fresh);
+                  const result = await sanitizeQuirks(deps, {
+                    apply: applyReq,
+                    worktree: options.worktree,
+                    commitTouches: evidence.commitTouches,
+                    wikiMatches: evidence.wikiMatches,
+                  });
+                  lines.push("## Quirk Sanitize", "", ...formatSanitizeFindings(result, applyReq));
+                  const autoLine = formatSanitizeStatusLine(readSanitizeStatus(options.storePath));
+                  if (autoLine) lines.push("", autoLine);
+                } catch (err) {
+                  appendDebugLog(options.logFilePath, {
+                    scope: "chat.message",
+                    message: "Failed to run quirk sanitize",
+                    error: err,
+                  });
+                  lines.push("## Quirk Sanitize", "", "Sanitize failed — ensure the workspace is indexed, then see the plugin log for details.");
+                }
+              }
+            }
           } else if (arg.startsWith("add ")) {
             lines.push(
               "## Add Quirk",
@@ -2331,8 +2392,12 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
             if (flags.length > 0) {
               lines.push(`Flags: ${flags.join(", ")}`);
             }
+            const autoSanitizeLine = formatSanitizeStatusLine(readSanitizeStatus(options.storePath));
+            if (autoSanitizeLine) {
+              lines.push(autoSanitizeLine);
+            }
 
-            lines.push("", "Commands:", "- `/quirk` — show this status", "- `/quirk lint` — health-check quirks", "- `/quirk add <text>` — instructions to use the add_quirk tool");
+            lines.push("", "Commands:", "- `/quirk` — show this status", "- `/quirk lint` — health-check quirks", "- `/quirk sanitize` — preview outdated quirks (dry-run)", "- `/quirk sanitize apply` — remove deterministic findings", "- `/quirk add <text>` — instructions to use the add_quirk tool");
           }
 
           const quirkMsg = lines.join("\n");
@@ -2828,6 +2893,9 @@ export const ragPlugin: Plugin = async (
     : undefined;
 
   setupPhase("hooks", "begin");
+  // One idle tracker per plugin instance: the event hook feeds it, the
+  // background watcher (idle gate) and the auto-sanitize schedule read it.
+  const idleTracker = createSessionIdleTracker();
   const hooks = createRagHooks({
     cfg: effectiveCfg,
     storePath,
@@ -2840,6 +2908,7 @@ export const ragPlugin: Plugin = async (
     descriptionProvider,
     stateSync,
     client: input.client,
+    sessionIdle: idleTracker,
   });
 
   setupPhase("hooks", "end");
@@ -2847,9 +2916,36 @@ export const ragPlugin: Plugin = async (
   // Start background auto-indexer if enabled
   setupPhase("watcher", "begin");
   const autoIndexCfg = effectiveCfg.openCode.autoIndex ?? { enabled: false, debounceMs: 5000, intervalMs: 300000 };
+  // The watcher lock doubles as the SINGLE-OWNER guarantee for the whole
+  // background schedule — index passes AND auto-sanitize. The plugin
+  // therefore creates the indexer even when autoIndex is off but
+  // `memory.sanitize.auto.enabled` is on (sanitize-only mode: watchdog and
+  // lock only, no chokidar, no passes). Toggling BOTH flags on at load-time
+  // off still needs a plugin reload — the documented autoIndex caveat.
+  const sanitizeAutoOn = effectiveCfg.memory?.sanitize?.auto?.enabled === true;
   if (setupPhaseSkipped(setupFlags, "watcher")) {
     setupLog("phase skipped: watcher — background auto-index disabled for this session");
-  } else if (autoIndexCfg.enabled) {
+  } else if (autoIndexCfg.enabled || sanitizeAutoOn) {
+    // Auto-sanitize: opt-in, idle-gated, capped, judgment-free subset only.
+    // Every gate lives inside the runner and consults a FRESH disk read, so
+    // thresholds and the enable flag apply without a plugin reload (the
+    // watcher itself is a load-time object).
+    const freshConfigAtFire = () => refreshConfig(input.directory, effectiveCfg);
+    const sanitizeRunner = createAutoSanitizeRunner({
+      makeDeps: () => ({
+        embedder: liveEmbedder,
+        store,
+        keywordIndex,
+        cfg: freshConfigAtFire(),
+        storePath,
+        flushState: () => stateSync.flush(["quirks"]),
+      }),
+      storePath,
+      worktree: input.directory,
+      logFilePath,
+      logLevel,
+      getFreshConfig: freshConfigAtFire,
+    });
     const indexer = createBackgroundIndexer({
       cwd: input.directory,
       storePath,
@@ -2862,6 +2958,12 @@ export const ragPlugin: Plugin = async (
       descriptionProvider,
       stateSync,
       dimension: vectorDimension,
+      sessionProbe: idleTracker.probe,
+      getFreshConfig: freshConfigAtFire,
+      indexingEnabled: autoIndexCfg.enabled,
+      onIdleTick: (idleMs) => {
+        void sanitizeRunner.evaluate(idleMs);
+      },
     });
 
     backgroundIndexers.set(input.directory, indexer);

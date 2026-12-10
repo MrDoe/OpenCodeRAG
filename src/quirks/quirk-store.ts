@@ -2,7 +2,8 @@ import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync, mkdi
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { EmbeddingProvider, VectorStore, KeywordIndex, SearchResult } from "../core/interfaces.js";
-import type { RagConfig } from "../core/config.js";
+import type { RagConfig, QuirkSanitizeConfig } from "../core/config.js";
+import type { FileTouchTimestamps } from "../indexer/git-diff.js";
 import { retrieve } from "../retriever/retriever.js";
 import { isQuirkAllowed } from "./monitor.js";
 import { TOOL_ERROR_QUIRK_TAG, type Quirk, type QuirkInput } from "./types.js";
@@ -779,6 +780,252 @@ export async function lintQuirks(deps: QuirkStoreDeps): Promise<string[]> {
   }
 
   return issues;
+}
+
+// ── Sanitize (outdated-quirk detection + enforcement) ───────────────────────
+
+/** Why {@link sanitizeQuirks} flagged a quirk. */
+export type SanitizeReason =
+  | "low-confidence"
+  | "duplicate"
+  | "dead-source-ref"
+  | "contradiction-candidate"
+  | "protected"
+  | "cap-exceeded";
+
+/** One flagged quirk in a sanitize plan. */
+export interface SanitizeFinding {
+  id: string;
+  content: string;
+  quirkType?: string;
+  tags: string[];
+  confidence: number;
+  lastObserved: string;
+  sourceRef?: string;
+  reason: SanitizeReason;
+  /** Human-readable one-liner (kept short — findings render inside chat output). */
+  detail: string;
+  /** True when `apply` mutates this quirk; contradiction candidates are report-only. */
+  actionable: boolean;
+  /** Supporting evidence for `contradiction-candidate` (newer commit subject / wiki page). */
+  evidence?: string;
+}
+
+/** Inputs for {@link sanitizeQuirks}. */
+export interface SanitizeOptions {
+  /** False → plan only, zero mutations. */
+  apply: boolean;
+  /** Workspace root for `sourceRef` resolution; omit to skip the dead-ref signal. */
+  worktree?: string;
+  /** Git touch map over the quirk sourceRefs (see `collectSanitizeEvidence`). */
+  commitTouches?: FileTouchTimestamps | null;
+  /**
+   * Returns wiki pages that document the same ground as the quirk AND were
+   * reviewed after it — the caller builds this over `getWikiGraph` so the
+   * store module stays free of the wiki dependency.
+   */
+  wikiMatches?: (quirk: Quirk) => { pageId: string; title: string; lastReviewedRaw?: string }[];
+  /** Cap on mutations this run (auto pass); overflow findings flip to `cap-exceeded`. */
+  cap?: number;
+  /** Fresh-read sanitize config; defaults to `deps.cfg.memory.sanitize`. */
+  cfgOverride?: Partial<QuirkSanitizeConfig>;
+}
+
+/** Outcome of a {@link sanitizeQuirks} run. */
+export interface SanitizeResult {
+  scanned: number;
+  findings: SanitizeFinding[];
+  /** Tombstones written (action "delete"). 0 in a preview. */
+  removed: number;
+  /** Confidences reduced (action "reduce"). 0 in a preview. */
+  reduced: number;
+  /** Findings that stay on the record without mutation in an applied run. */
+  reported: number;
+  /** True when cap-overflow left actionable findings for a later run. */
+  pending: boolean;
+}
+
+const URL_LIKE_REF = /^(https?|file):\/\//i;
+
+/** Normalize a sourceRef/ git key to comparable posix form (no case folding). */
+function posixRef(ref: string): string {
+  return ref.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+/**
+ * Newest commit (seconds, subject) touching the quirk's sourceRef, matching
+ * the walk's repo-relative posix keys exactly or by path suffix in either
+ * direction (sourceRefs may be written absolute or workspace-relative).
+ */
+function refTouch(
+  touches: FileTouchTimestamps,
+  ref: string,
+): { ts: number; subject?: string } | undefined {
+  const key = posixRef(ref);
+  let hit = touches.timestamps.get(key);
+  if (hit === undefined) {
+    for (const [file, ts] of touches.timestamps) {
+      if (key.endsWith(`/${file}`) || file.endsWith(`/${key}`)) { hit = ts; break; }
+    }
+  }
+  if (hit === undefined) return undefined;
+  return { ts: hit, subject: touches.subjects?.get(posixRef(ref)) ?? touches.subjects?.get(key) };
+}
+
+/**
+ * Detect outdated quirks and (optionally) enforce.
+ *
+ * Deterministic signals (auto-safe): confidence at/below the floor, greedy
+ * near-duplicate supersession (highest confidence wins the cluster), and a
+ * `sourceRef` whose file no longer exists. The contradiction signal (the
+ * sourceRef got committed after the quirk's `lastObserved`, or a wiki page
+ * covering the same sourceRefs/tags was reviewed later) is EVIDENCE ONLY —
+ * whether newer ground truly contradicts the quirk is judgment, so it never
+ * mutates here; the agent decides via `delete_quirk`/`update_quirk` exactly
+ * like wiki-lint delegates contradictions to the agent.
+ *
+ * Deletions go through {@link removeQuirk} (durable tombstone, embedder-free);
+ * `action: "reduce"` halves confidence via {@link updateQuirk} (needs a live
+ * embedder — a failed reduce never aborts the run).
+ */
+export async function sanitizeQuirks(deps: QuirkStoreDeps, opts: SanitizeOptions): Promise<SanitizeResult> {
+  const cfg = { ...(deps.cfg.memory?.sanitize ?? ({} as QuirkSanitizeConfig)), ...(opts.cfgOverride ?? {}) };
+  const deleteFloor = cfg.deleteBelowConfidence ?? deps.cfg.memory?.minConfidence ?? 0.5;
+  const dupSim = cfg.duplicateSimilarity ?? 0.85;
+  const action = cfg.action ?? "delete";
+  const protect = (cfg.protectTags ?? []).map((t) => t.toLowerCase());
+  const quirks = await listQuirks(deps);
+
+  const findings: SanitizeFinding[] = [];
+  const flagged = new Set<string>();
+  const base = (q: Quirk): Omit<SanitizeFinding, "reason" | "detail" | "actionable"> => ({
+    id: q.id, content: q.content, quirkType: q.quirkType, tags: q.tags,
+    confidence: q.confidence, lastObserved: q.lastObserved, sourceRef: q.sourceRef,
+  });
+  const flag = (q: Quirk, reason: SanitizeReason, detail: string, actionable: boolean, evidence?: string): void => {
+    flagged.add(q.id);
+    findings.push({ ...base(q), reason, detail, actionable, ...(evidence ? { evidence } : {}) });
+  };
+
+  // Deterministic signals, in strict priority: low-confidence → duplicate →
+  // dead ref → contradiction. Sorted confidence-desc, recency-desc, so the
+  // greedy duplicate pass always keeps the strongest member of a cluster.
+  const sorted = [...quirks].sort(
+    (a, b) => (b.confidence - a.confidence) || (b.lastObserved ?? "").localeCompare(a.lastObserved ?? ""),
+  );
+  const kept: Quirk[] = [];
+  for (const q of sorted) {
+    if (protect.some((t) => q.tags.some((tag) => tag.toLowerCase() === t))) {
+      // Protected: surface (transparency in the preview) but never act.
+      findings.push({ ...base(q), reason: "protected", detail: "carries a protected tag", actionable: false });
+      continue;
+    }
+    if (q.confidence <= deleteFloor) {
+      flag(q, "low-confidence", `confidence ${(q.confidence * 100).toFixed(0)}% ≤ ${(deleteFloor * 100).toFixed(0)}% (never recalled anyway)`, action !== "report");
+      continue;
+    }
+    const dup = kept.find((k) => lexicalSimilarity(k.content, q.content) > dupSim);
+    if (dup) {
+      flag(q, "duplicate", `near-duplicate of kept winner ${dup.id.slice(0, 8)} — the strongest of the cluster stays`, action !== "report");
+      continue;
+    }
+    if (opts.worktree && q.sourceRef && !URL_LIKE_REF.test(q.sourceRef) && !existsSync(path.resolve(opts.worktree, posixRef(q.sourceRef)))) {
+      flag(q, "dead-source-ref", `sourceRef \`${q.sourceRef}\` no longer exists`, action !== "report");
+      continue;
+    }
+    // Contradiction candidates — evidence only, never actionable.
+    let evidence: string | undefined;
+    const qMs = Date.parse(q.lastObserved) || 0;
+    if (opts.commitTouches && q.sourceRef && !URL_LIKE_REF.test(q.sourceRef) && qMs > 0) {
+      const touch = refTouch(opts.commitTouches, q.sourceRef);
+      if (touch && touch.ts * 1000 > qMs) {
+        evidence = `committed after this quirk: ${touch.subject ?? "(subject unavailable)"} (${new Date(touch.ts * 1000).toISOString().slice(0, 10)})`;
+      }
+    }
+    if (!evidence && opts.wikiMatches && qMs > 0) {
+      const pages = opts.wikiMatches(q);
+      const newer = pages.filter((p) => (Date.parse(p.lastReviewedRaw ?? "") || 0) > qMs).slice(0, 3);
+      if (newer.length > 0) {
+        evidence = `newer wiki coverage: ${newer.map((p) => `\`${p.pageId}\` (${p.lastReviewedRaw ?? "?"})`).join(", ")}`;
+      }
+    }
+    if (evidence) {
+      flag(q, "contradiction-candidate", "newer ground may contradict this quirk — judge before acting", false, evidence);
+      kept.push(q); // still a cluster winner for later duplicates
+      continue;
+    }
+    kept.push(q);
+  }
+
+  // Enforcement (apply only). Cap-checked against mutations ACTUALLY applied —
+  // a failed delete does not free budget.
+  let removed = 0;
+  let reduced = 0;
+  let pending = false;
+  if (opts.apply && action !== "report") {
+    for (const f of findings) {
+      if (!f.actionable) continue;
+      if (opts.cap != null && removed + reduced >= opts.cap) {
+        f.reason = "cap-exceeded";
+        f.actionable = false;
+        f.detail = `cap of ${opts.cap} per run reached — pending for the next run`;
+        pending = true;
+        continue;
+      }
+      try {
+        if (action === "reduce") {
+          await updateQuirk(deps, f.id, {
+            confidence: Math.max(0.05, Math.min(f.confidence * 0.5, deleteFloor - 0.05)),
+          });
+          reduced++;
+        } else {
+          await removeQuirk(deps, f.id);
+          removed++;
+        }
+      } catch (err) {
+        f.actionable = false;
+        f.detail = `mutation failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  }
+
+  return {
+    scanned: quirks.length,
+    findings,
+    removed,
+    reduced,
+    reported: findings.filter((f) => !f.actionable).length,
+    pending,
+  };
+}
+
+/** Format a {@link SanitizeResult} as markdown lines (shared by slash + CLI). */
+export function formatSanitizeFindings(result: SanitizeResult, applied: boolean): string[] {
+  if (result.findings.length === 0) {
+    return [`No outdated quirks found (${result.scanned} scanned) — memory is clean.`];
+  }
+  const order: SanitizeReason[] = ["low-confidence", "duplicate", "dead-source-ref", "cap-exceeded", "contradiction-candidate", "protected"];
+  const head = applied
+    ? `Sanitize applied — ${result.removed} removed, ${result.reduced} reduced, ${result.reported} reported (${result.findings.length} findings, ${result.scanned} scanned):`
+    : `Sanitize preview (dry-run) — ${result.findings.length} finding(s) on ${result.scanned} quirks, nothing mutated:`;
+  const lines = [head, ""];
+  for (const reason of order) {
+    const group = result.findings.filter((f) => f.reason === reason);
+    if (group.length === 0) continue;
+    lines.push(`**${reason.replace(/-/g, " ")}** (${group.length})`);
+    for (const f of group) {
+      const clip = f.content.length > 90 ? `${f.content.slice(0, 89)}…` : f.content;
+      lines.push(`- \`${f.id.slice(0, 8)}\` ${clip}  `);
+      lines.push(`  _${f.detail}${f.evidence ? ` — ${f.evidence}` : ""}_`);
+    }
+    lines.push("");
+  }
+  if (!applied) {
+    lines.push("Run with `apply` to remove the deterministic findings; contradiction candidates stay report-only for judgment.");
+  } else if (result.pending) {
+    lines.push("Run again to continue — the per-run cap left findings pending.");
+  }
+  return lines;
 }
 
 /** Simple Jaccard-based lexical similarity (word overlap). */

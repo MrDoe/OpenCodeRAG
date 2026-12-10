@@ -324,6 +324,7 @@ const PRESERVED_STORE_ENTRIES = [
   "quirk-orphans.json",
   "runtime-overrides.json",
   "watcher-status.json",
+  "sanitize-status.json",
   ".desc-cache.json",
   "keyword-index.json",
   "eval-sessions",

@@ -126,3 +126,135 @@ describe("background indexer integration", () => {
     assert.equal(existsSync(path.join(storeDir, "watcher.lock")), false, "owner releases the lock on close");
   });
 });
+
+describe("background indexer session idle gating", () => {
+  const IDLE_MS = 10 * 60_000;   // >> idleMinutes
+  const ACTIVE_MS = 0;
+  let workspaceDir: string;
+  let storeDir: string;
+  let logFilePath: string;
+  const embedder = new TestEmbedder();
+
+  before(async () => {
+    workspaceDir = await makeTempDir("idle-ws");
+    storeDir = await makeTempDir("idle-store");
+    logFilePath = path.join(workspaceDir, "test.log");
+  });
+
+  after(async () => {
+    try { await fs.rm(workspaceDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { await fs.rm(storeDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  function makeProbe(): { idleMs: () => number; onActivity: (cb: () => void) => () => void; set(ms: number): void } {
+    let value = IDLE_MS;
+    return {
+      idleMs: () => value,
+      onActivity: () => () => {},
+      set: (ms) => { value = ms; },
+    };
+  }
+
+  // Poll instead of fixed sleeps: under the parallel load of the full
+  // integration run (three suites + spawned opencode) even an immediate
+  // initial pass can need well over a second — fixed margins flaked there.
+  async function waitFor(check: () => Promise<boolean>, timeoutMs: number, what: string): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await check()) return;
+      await delay(250);
+    }
+    assert.fail(`timed out after ${timeoutMs}ms waiting for: ${what}`);
+  }
+
+  function idleConfig(idleMinutes: number): RagConfig {
+    return {
+      ...testConfig(),
+      openCode: {
+        ...testConfig().openCode,
+        autoIndex: {
+          enabled: true,
+          debounceMs: 50,
+          intervalMs: 100,
+          idleMinutes,
+          checkIntervalMs: 1000, // clamped to 5000 — a full watchdog tick within the test budget
+        },
+      },
+    };
+  }
+
+  it("bootstrap override: a never-indexed workspace indexes immediately even while active", { timeout: 120000 }, async () => {
+    await writeFile(path.join(workspaceDir, "boot.ts"), "export const boot = 1;\n");
+    const probe = makeProbe();
+    probe.set(ACTIVE_MS);
+    const store = new LanceDbStore(storeDir, 4);
+    const indexer = createBackgroundIndexer({
+      cwd: workspaceDir,
+      storePath: storeDir,
+      config: idleConfig(2),
+      store,
+      embedder,
+      logFilePath,
+      sessionProbe: probe,
+    });
+    // The store was empty (no manifest) → the initial pass must NOT wait for idle.
+    await waitFor(async () => (await store.count()) >= 1, 30_000, "bootstrap initial pass despite active sessions");
+    await indexer.close();
+    await store.close();
+  });
+
+  it("defers a reactive pass while active and runs it once idle", { timeout: 120000 }, async () => {
+    // Fresh store dir so the initial pass is the bootstrap (immediate).
+    const storeDir2 = await makeTempDir("idle-store2");
+    await writeFile(path.join(workspaceDir, "def.ts"), "export const def = 1;\n");
+    const probe = makeProbe();
+    const store = new LanceDbStore(storeDir2, 4);
+    const indexer = createBackgroundIndexer({
+      cwd: workspaceDir,
+      storePath: storeDir2,
+      config: idleConfig(2),
+      store,
+      embedder,
+      logFilePath,
+      sessionProbe: probe,
+    });
+    await waitFor(async () => (await store.count()) >= 1, 30_000, "initial bootstrap pass");
+    const baseline = await store.count();
+
+    probe.set(ACTIVE_MS);
+    await writeFile(path.join(workspaceDir, "later.ts"), "export const later = 2;\n");
+    await delay(3000); // past debounce + a full watchdog period while active
+    assert.equal(await store.count(), baseline, "no pass may run while a session is active");
+
+    probe.set(IDLE_MS);
+    await waitFor(async () => (await store.count()) > baseline, 30_000, "deferred pass after sessions went idle");
+
+    await indexer.close();
+    await store.close();
+    try { await fs.rm(storeDir2, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  it("idleMinutes: 0 disables gating entirely (old pass-on-change behaviour)", { timeout: 120000 }, async () => {
+    const storeDir3 = await makeTempDir("idle-store3");
+    await writeFile(path.join(workspaceDir, "nogate.ts"), "export const nogate = 1;\n");
+    const probe = makeProbe();
+    probe.set(ACTIVE_MS);
+    const store = new LanceDbStore(storeDir3, 4);
+    const indexer = createBackgroundIndexer({
+      cwd: workspaceDir,
+      storePath: storeDir3,
+      config: idleConfig(0),
+      store,
+      embedder,
+      logFilePath,
+      sessionProbe: probe,
+    });
+    await waitFor(async () => (await store.count()) >= 1, 30_000, "ungated initial pass while active");
+    await writeFile(path.join(workspaceDir, "added.ts"), "export const added = 2;\n");
+    // idleMinutes 0 → the gate is always satisfied even while active
+    await waitFor(async () => (await store.count()) >= 2, 30_000, "reactive pass despite active sessions (gating off)");
+    await indexer.close();
+    await store.close();
+    try { await fs.rm(storeDir3, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+});

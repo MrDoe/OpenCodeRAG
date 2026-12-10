@@ -86,7 +86,11 @@
       "enabled": false,
       "debounceMs": 2000,
       "intervalMs": 300000,
-      "watcher": "chokidar"
+      "watcher": "chokidar",
+      "idleMinutes": 2,
+      "onActivity": "abort",
+      "initialPassMaxDelayMs": 600000,
+      "checkIntervalMs": 30000
     }
   },
   "chunking": {
@@ -190,6 +194,19 @@
     "decay": {
       "enabled": false,
       "halfLifeDays": 30
+    },
+    "sanitize": {
+      "enabled": true,
+      "action": "delete",
+      "deleteBelowConfidence": 0.5,
+      "duplicateSimilarity": 0.85,
+      "protectTags": [],
+      "auto": {
+        "enabled": false,
+        "idleMinutes": 15,
+        "minIntervalHours": 24,
+        "maxDeletionsPerRun": 25
+      }
     }
   },
   "ui": {

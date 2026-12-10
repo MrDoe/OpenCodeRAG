@@ -464,7 +464,11 @@ Controls the OpenCode plugin integration.
       "enabled": false,
       "debounceMs": 2000,
       "intervalMs": 300000,
-      "watcher": "chokidar"
+      "watcher": "chokidar",
+      "idleMinutes": 2,
+      "onActivity": "abort",
+      "initialPassMaxDelayMs": 600000,
+      "checkIntervalMs": 30000
     }
   }
 }
@@ -481,6 +485,10 @@ Controls the OpenCode plugin integration.
 | `autoIndex.debounceMs` | `2000` | Debounce delay for file change events |
 | `autoIndex.intervalMs` | `300000` | Periodic full-index interval, only used by git backend (ignored with chokidar) |
 | `autoIndex.watcher` | `"chokidar"` | File-change detection backend: `"chokidar"` (real-time FS events) or `"git"` (poll-based diff) |
+| `autoIndex.idleMinutes` | `2` | Session must be quiet this long before the plugin-owned watcher acts. Deferred passes coalesce into one at the idle boundary. `0` disables idle gating (pass on change, as before) |
+| `autoIndex.onActivity` | `"abort"` | When a session becomes active again mid-pass: `"abort"` stops the pass at the next file boundary (backlog preserved, pause is not counted as a failure), `"finish"` lets the pass complete and only gates new passes |
+| `autoIndex.initialPassMaxDelayMs` | `600000` | Cap on deferring the startup/initial pass; a NEVER-indexed workspace runs it regardless of activity (bootstrap override - an un-searchable index is worse than brief contention) |
+| `autoIndex.checkIntervalMs` | `30000` | Shared idle-watchdog cadence: re-arms deferred passes, reflects the pause in `watcher-status.json`, and evaluates the auto-sanitize schedule |
 | `readNoResultsBehavior` | `"hint"` | Behavior when read returns no results: `"hint"` (suggest related files), `"empty"`, or `"error"` |
 | `injectSystemPrompt` | `true` | Inject RAG tool guidance into the system prompt when the session's tool catalog exposes the RAG tools (skipped automatically for tool-less agents such as `explore`; disable to save tokens once agents know the tools) |
 | `agentsMdDetail` | `"auto"` | How much of the protocol `AGENTS.md` carries: `"auto"` writes the compact form while `injectSystemPrompt` delivers the full one (one carrier, one copy - the same 40 lines in both cost ~1 100 tokens per turn and measured compliance did not improve), `"full"` always writes the complete protocol (standalone repos, agents without the plugin), `"compact"` always the short form |
@@ -568,6 +576,19 @@ Controls the quirk/experiential memory system — persistent storage of gotchas,
     "decay": {
       "enabled": false,
       "halfLifeDays": 30
+    },
+    "sanitize": {
+      "enabled": true,
+      "action": "delete",
+      "deleteBelowConfidence": 0.5,
+      "duplicateSimilarity": 0.85,
+      "protectTags": [],
+      "auto": {
+        "enabled": false,
+        "idleMinutes": 15,
+        "minIntervalHours": 24,
+        "maxDeletionsPerRun": 25
+      }
     }
   }
 }
@@ -585,6 +606,15 @@ Controls the quirk/experiential memory system — persistent storage of gotchas,
 | `autoInjectLatencyBudgetMs` | `2000` | Maximum latency (ms) for auto-inject quirk recall. If the embedder is slower than this, injection is skipped for that message. Set to `0` to disable the timeout. |
 | `decay.enabled` | `false` | Enable confidence decay over time for aging quirks. |
 | `decay.halfLifeDays` | `30` | Number of days after which a quirk's confidence halves (only when decay is enabled). |
+| `sanitize.enabled` | `true` | Gate for applying sanitize (`/quirk sanitize apply`, `opencode-rag quirk sanitize --apply`). `false` keeps the dry-run preview working but refuses every mutation. |
+| `sanitize.action` | `"delete"` | What an applied deterministic finding does: `"delete"` tombstones the quirk (embedder-free), `"reduce"` halves its confidence (needs a live embedder; next run may delete it), `"report"` mutates nothing. |
+| `sanitize.deleteBelowConfidence` | `0.5` | Quirks with confidence at/below this value count as outdated. Defaults to `minConfidence` - such quirks already never surface through recall, so removing them cannot lose reachable knowledge. |
+| `sanitize.duplicateSimilarity` | `0.85` | Lexical similarity above which two quirks are near-duplicates. The cluster winner (highest confidence, then newest) is kept; losers are flagged. Same metric as the auto-capture dedup. |
+| `sanitize.protectTags` | `[]` | Quirks carrying any of these tags are never removed or reduced (e.g. `["decision"]`). Surfaced as informational `protected` findings in the preview. |
+| `sanitize.auto.enabled` | `false` | Opt-in background sanitize while all sessions are idle. Mutates durable memory with nobody typing, hence strictly opt-in; judgment-free subset only, capped per run. See `openCode.autoIndex` docs for the shared watchdog. |
+| `sanitize.auto.idleMinutes` | `15` | Quiet minutes required before an auto pass runs (the indexer's gate is separate and shorter - cleanup should wait out real work). |
+| `sanitize.auto.minIntervalHours` | `24` | Minimum hours between auto passes (cooldown persisted in `{storePath}/sanitize-status.json`, survives rebuilds and restarts). |
+| `sanitize.auto.maxDeletionsPerRun` | `25` | Hard cap per auto pass; overflow findings stay pending for a later run, so a misconfigured threshold can never wipe the store in one go. |
 | `passiveCapture` | `false` | Automatically extract quirks from each completed agent turn by running the description LLM on the exchange text (error signals only). Requires `description.enabled`. |
 | `promptEnforcement` | `true` | Upgrade the system-prompt quirk nudge into a mandatory trigger with explicit rules (build/test/type errors fixed, undocumented constraints discovered, etc.). |
 | `sessionEndExtraction` | `true` | Summarize the full session transcript into quirks on session end (via event hook). Requires `description.enabled`. |

@@ -398,6 +398,10 @@ When `memory.enabled` is `true`, the plugin provides persistent, cross-session m
    - **Bounded**: At most `memory.toolErrorProactiveMaxItems` (default `5`) gotchas. The block is **frozen per session** — it sits at the very front of the prompt prefix, so recomputing it per request would invalidate the provider's prompt-prefix cache (issue #43); a gotcha created mid-session is surfaced in the next session. Toggle with `memory.toolErrorProactiveInject` (default `true`).
    - **Net effect**: the first occurrence of a failure is unavoidable (no knowledge exists yet) — but it is recorded, and every later session is warned *before* the call.
 
+10. **Sanitize outdated quirks (`/quirk sanitize`)** — `quirk lint` reports; sanitize *enforces*. `/quirk sanitize` (dry-run) and `/quirk sanitize apply` detect outdated memory by deterministic signals — confidence at/below `memory.sanitize.deleteBelowConfidence` (such quirks never get recalled anyway), greedy near-duplicate supersession at `duplicateSimilarity` (the strongest member of a cluster survives), and a `sourceRef` whose file no longer exists. Apply tombstones them via the same durable deletion path as `delete_quirk` (embedder-free); set `memory.sanitize.action` to `"reduce"` to halve confidence instead (needs a live embedder) or `"report"` to never mutate. A fourth signal — **contradiction candidates** — is evidence, not a verdict: the quirk's `sourceRef` was committed after the quirk was created, or a wiki page covering the same `sourceRefs`/tags was reviewed later. Whether the newer ground truly contradicts the note is judgment, so the command only prints the quirk next to the commit subject / wiki page and lets the agent decide via `update_quirk`/`delete_quirk` — exactly like wiki-lint delegates contradictions to the agent. `memory.sanitize.protectTags` exempts tags; `memory.sanitize.enabled: false` disables apply (preview keeps working). CLI twin: `opencode-rag quirk sanitize [--apply] [--no-evidence]`.
+
+11. **Auto-sanitize while idle (opt-in)** — `memory.sanitize.auto.enabled: false` by default: unlike the explicit command, a background pass mutates durable memory with nobody typing, so it must be opted into. When on, the plugin's session-idle watchdog (shared with the idle-gated indexer, see [Background Auto-Indexing](#background-auto-indexing)) runs a sanitize pass after `auto.idleMinutes` minutes without a single `session.*` event, at most once per `auto.minIntervalHours`, and NEVER more than `auto.maxDeletionsPerRun` tombstones per run — overflow stays pending for the next pass, so a misconfigured threshold cannot wipe the store in one go. It acts on the deterministic subset only (contradiction candidates are recorded into `{storePath}/sanitize-status.json` for the next interactive sanitize to surface; the file also carries the cooldown timestamp and survives full rebuilds). Every run logs with scope `autoSanitize`; `/quirk` prints the last-run summary.
+
 **Config example:**
 ```json
 {
@@ -540,9 +544,38 @@ The plugin spawns one `BackgroundIndexer` per workspace directory (via `src/watc
 **One watcher per workspace:** the plugin claims a cross-process lock at
 `{storePath}/watcher.lock` before starting a watcher. If another process
 already runs the watcher (a second OpenCode session, or `opencode-rag index
---watch`), the new instance stays dormant — no chokidar watcher, no initial
-pass — and takes over ~60s after the owning process exits. This prevents
+--watch`), the new instance stays dormant - no chokidar watcher, no initial
+pass - and takes over ~60s after the owning process exits. This prevents
 multiple watchers from racing on the same store.
+
+**Session idle gating (2.15+):** the plugin-owned watcher acts only while
+sessions are idle - an index pass hammering the shared embedding endpoint
+competes with the very model calls the working session depends on. Every
+`session.*` event bumps one activity timestamp; the pass machinery reads it
+through a session probe:
+
+- Passes are deferred while active (`autoIndex.idleMinutes`, default 2, `0`
+  disables gating entirely); a burst of edits during a working session
+  coalesces into ONE pass at the idle boundary. The periodic git tick is
+  skipped while active.
+- A session becoming active AGAIN mid-pass **cooperatively aborts** it at the
+  next file boundary (`autoIndex.onActivity: "abort"`; `"finish"` lets the
+  pass complete) - the backlog survives and re-runs next idle. A pause is
+  status, not failure: it never bumps `consecutiveFailures` and shows up in
+  `watcher-status.json` as `pausedReason: "session-active"`.
+- The startup/initial pass is gated too, with a **bootstrap override**: a
+  never-indexed workspace indexes immediately regardless of activity, and a
+  deferral never exceeds `initialPassMaxDelayMs` (default 10 min) - an
+  un-searchable index silently breaks every `search_semantic` call, which is
+  worse than brief contention.
+- One unref'd watchdog timer per owner process (`autoIndex.checkIntervalMs`,
+  default 30 s) re-arms deferred passes and evaluates the schedule - and
+  doubles as the clock for the opt-in **auto-sanitize** pass (section 9.11),
+  which shares the lock's single-owner guarantee. The CLI `index --watch`
+  passes no probe: it stays ungated, as before.
+- Thresholds are re-read from disk at every fire, so TUI/config edits to the
+  idle knobs apply without a restart; only the *existence* of the schedule
+  is load-time (same caveat as `autoIndex.enabled` itself).
 
 ## Shell Auto-Background (Long-Running Commands)
 

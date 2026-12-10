@@ -919,6 +919,25 @@ export const SETTINGS_SECTIONS: SettingSection[] = [
         advanced: true,
         description: "Change detector: chokidar watches the filesystem, git polls git status (more robust on network drives).",
       }),
+      number(["openCode", "autoIndex", "idleMinutes"], "Idle gate (minutes)", {
+        advanced: true,
+        minimum: 0,
+        description: "Session must be quiet this long before the watcher acts. Deferred passes coalesce into one at the idle boundary. 0 disables idle gating (index on change, as before).",
+      }),
+      enumField(["openCode", "autoIndex", "onActivity"], "Mid-pass behavior", ["abort", "finish"], {
+        advanced: true,
+        description: "When a session resumes mid-pass: abort stops at the next file boundary (backlog re-runs idle), finish lets the pass complete.",
+      }),
+      number(["openCode", "autoIndex", "initialPassMaxDelayMs"], "Initial pass max delay (ms)", {
+        advanced: true,
+        minimum: 0,
+        description: "Cap on deferring the startup pass; a never-indexed workspace ignores it and indexes at once.",
+      }),
+      number(["openCode", "autoIndex", "checkIntervalMs"], "Idle watchdog cadence (ms)", {
+        advanced: true,
+        minimum: 1000,
+        description: "How often the owner process re-checks for idle (re-arms deferred passes, runs the auto-sanitize schedule).",
+      }),
       boolean(["openCode", "shell", "backgroundGuidance"], "Background guidance", {
         advanced: true,
         description: "Tell the agent to run long commands in the background instead of blocking.",
@@ -1097,6 +1116,47 @@ export const SETTINGS_SECTIONS: SettingSection[] = [
         advanced: true,
         minimum: 1,
         description: "Days after which a quirk's confidence halves.",
+      }),
+      boolean(["memory", "sanitize", "enabled"], "Sanitize apply allowed", {
+        description: "Gate for `/quirk sanitize apply` and the CLI's --apply. False keeps the dry-run preview but refuses every mutation.",
+      }),
+      enumField(["memory", "sanitize", "action"], "Sanitize action", ["delete", "reduce", "report"], {
+        description: "What an applied deterministic finding does: delete (tombstone), reduce (halve confidence), report (never mutate).",
+      }),
+      number(["memory", "sanitize", "deleteBelowConfidence"], "Outdated at/below confidence", {
+        minimum: 0,
+        maximum: 1,
+        step: 0.05,
+        description: "Quirks at/below this confidence count as outdated. Defaults to the recall floor - such quirks never surface anyway.",
+      }),
+      number(["memory", "sanitize", "duplicateSimilarity"], "Duplicate similarity", {
+        minimum: 0,
+        maximum: 1,
+        step: 0.01,
+        description: "Lexical similarity above which two quirks are near-duplicates; the strongest of a cluster is kept.",
+      }),
+      strings(["memory", "sanitize", "protectTags"], "Protected tags", {
+        advanced: true,
+        description: "Quirks carrying any of these tags are never removed or reduced.",
+      }),
+      boolean(["memory", "sanitize", "auto", "enabled"], "Auto-sanitize while idle", {
+        advanced: true,
+        description: "Opt-in background cleanup while all sessions are idle. Mutates durable memory with nobody typing, hence strictly opt-in; capped per run, judgment-free subset only.",
+      }),
+      number(["memory", "sanitize", "auto", "idleMinutes"], "Auto idle threshold (min)", {
+        advanced: true,
+        minimum: 1,
+        description: "Quiet minutes required before an auto sanitize pass runs.",
+      }),
+      number(["memory", "sanitize", "auto", "minIntervalHours"], "Auto cooldown (hours)", {
+        advanced: true,
+        minimum: 1,
+        description: "Minimum hours between auto sanitize passes (persisted, survives restarts).",
+      }),
+      number(["memory", "sanitize", "auto", "maxDeletionsPerRun"], "Auto cap per run", {
+        advanced: true,
+        minimum: 1,
+        description: "Hard cap on tombstones per auto pass; overflow stays pending for a later run.",
       }),
     ],
   },

@@ -412,6 +412,36 @@ opencode-rag quirk lint [options]
 |---|---|---|
 | `-c, --config <path>` | auto-detected | Path to config file |
 
+#### `quirk sanitize`
+
+Find outdated quirks — low confidence (at/below the floor, so never recalled anyway), greedy near-duplicate supersession, dead `sourceRef` files, and contradiction candidates (the sourceRef was committed after the quirk, or a wiki page covering the same source/tags was reviewed later). Without `--apply` this is a pure dry-run. With it, the three deterministic signals are mutated (tombstone by default; `memory.sanitize.action` selects `delete`/`reduce`/`report`) via the same durable deletion path as `delete_quirk`; contradiction candidates are **always report-only** — judging them belongs to the agent. Honors `memory.sanitize.protectTags` and refuses to mutate anything when `memory.sanitize.enabled` is `false`.
+
+```bash
+opencode-rag quirk sanitize [options]
+```
+
+**Options:**
+| Flag | Default | Description |
+|---|---|---|
+| `--apply` | off | Mutate deterministic findings; without it the run is a preview |
+| `--no-evidence` | evidence on | Skip the git/wiki contradiction walk (non-git workspaces degrade automatically) |
+| `-c, --config <path>` | auto-detected | Path to config file |
+
+**Example:**
+```bash
+$ opencode-rag quirk sanitize
+Sanitize preview (dry-run) — 3 finding(s) on 41 quirks, nothing mutated:
+**low-confidence** (1)
+- `quirk:9f2c…` npm needs --legacy-peer-deps …
+  _confidence 40% ≤ 50% (never recalled anyway)_
+...
+
+$ opencode-rag quirk sanitize --apply
+Sanitize applied — 2 removed, 0 reduced, 1 reported (3 findings, 41 scanned):
+```
+
+The slash-command twin is `/quirk sanitize` [`apply`]; the opt-in background variant is `memory.sanitize.auto` (see [Plugin guide](plugin.md#9-quirk-memory-experiential-memory)).
+
 #### `quirk test`
 
 Test whether a quirk with similar content already exists. Uses semantic search to find matching quirks and reports whether one has been appended before.

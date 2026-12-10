@@ -160,6 +160,13 @@ export function getUntrackedFiles(cwd: string): string[] {
 export interface FileTouchTimestamps {
   /** File path (posix, relative to the repo root) → newest commit unix seconds. */
   timestamps: Map<string, number>;
+  /**
+   * Newest commit subject per touched file — only populated when
+   * `captureSubjects` was requested. Carried by the SAME walk: the evidence a
+   * quirk-sanitize contradiction candidate needs is the commit message, and a
+   * second git spawn for it would double the cost of the only expensive step.
+   */
+  subjects?: Map<string, string>;
   /** Commits actually walked (for truncation reporting). */
   commitCount: number;
   /** True when `maxCommits` was hit — the map may miss older touches. */
@@ -174,12 +181,16 @@ export interface FileTouchTimestamps {
  * @param sinceIso - ISO date lower bound (validated `YYYY-MM-DD…` only, so a
  *   crafted value can never inject git options via argv).
  * @param maxCommits - Upper bound on walked commits.
+ * @param captureSubjects - Also record the newest commit SUBJECT per file
+ *   (default false — the field rides the existing walk; callers that need the
+ *   message as evidence pass true).
  * @returns The touch map, or `null` when git fails or the input is invalid.
  */
 export function getFileTouchTimestamps(
   cwd: string,
   sinceIso: string,
   maxCommits: number,
+  captureSubjects = false,
 ): FileTouchTimestamps | null {
   if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(sinceIso)) return null;
   if (!Number.isInteger(maxCommits) || maxCommits < 1 || maxCommits > 20000) return null;
@@ -192,17 +203,23 @@ export function getFileTouchTimestamps(
         `--since=${sinceIso}`,
         `--max-count=${maxCommits}`,
         "--name-only",
-        "--pretty=format:%x1f%ct",
+        // RS marks a commit header; %ct is its unix timestamp; %s the one-line
+        // subject (git guarantees the subject occupies a single line).
+        captureSubjects ? "--pretty=format:%x1f%ct%x1f%s" : "--pretty=format:%x1f%ct",
       ],
       { cwd, encoding: "utf-8", timeout: 15000, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
     );
 
     const timestamps = new Map<string, number>();
+    const subjects = captureSubjects ? new Map<string, string>() : undefined;
     let commitCount = 0;
     let currentTs = 0;
+    let currentSubject: string | undefined;
     for (const line of raw.split(/\r?\n/)) {
       if (line.startsWith("\x1f")) {
-        currentTs = Number(line.slice(1).trim());
+        const parts = line.split("\x1f");
+        currentTs = Number(parts[1]?.trim());
+        currentSubject = parts[2]?.trim() || undefined;
         commitCount++;
         continue;
       }
@@ -210,9 +227,12 @@ export function getFileTouchTimestamps(
       if (file.length === 0 || currentTs === 0) continue;
       const existing = timestamps.get(file);
       // --since walks newest-first: first touch wins; max() is belt-and-braces.
-      if (existing === undefined || currentTs > existing) timestamps.set(file, currentTs);
+      if (existing === undefined || currentTs > existing) {
+        timestamps.set(file, currentTs);
+        if (subjects && currentSubject) subjects.set(file, currentSubject);
+      }
     }
-    return { timestamps, commitCount, truncated: commitCount >= maxCommits };
+    return { timestamps, ...(subjects ? { subjects } : {}), commitCount, truncated: commitCount >= maxCommits };
   } catch {
     return null;
   }

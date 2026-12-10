@@ -95,6 +95,8 @@ type WatcherState = {
   consecutiveFailures?: number;
   /** Truncated error message from the last failed pass. */
   lastError?: string;
+  /** Set while passes are held off by the session idle gate (a pause, not a failure). */
+  pausedReason?: "session-active";
 };
 
 /** Aggregate status of the RAG index displayed in the sidebar. */
@@ -138,6 +140,7 @@ function loadWatcherStatus(storePath: string): WatcherState {
     consecutiveFailures:
       typeof raw.consecutiveFailures === "number" ? raw.consecutiveFailures : undefined,
     lastError: typeof raw.lastError === "string" ? raw.lastError : undefined,
+    pausedReason: raw.pausedReason === "session-active" ? "session-active" : undefined,
   };
 }
 
@@ -302,6 +305,8 @@ function renderSidebar(
     ? "Watcher disabled"
     : watcher.running
     ? "Watcher running\u2026"
+    : watcher.pausedReason === "session-active"
+    ? "Watcher paused \u00B7 session active"
     : watcherStale
     ? "Watcher: index may be stale"
     : `Watcher idle \u00B7 last ${formatRelativeTime(watcher.lastSuccessAt ?? watcher.lastRunAt)}`;
@@ -589,6 +594,10 @@ function buildSettingCategories(
 
   const memoryCfg = (cfg.memory ?? {}) as Record<string, unknown>;
   const memoryRo = (ro.memory ?? {}) as Record<string, unknown>;
+  const sanitizeCfg = (memoryCfg.sanitize ?? {}) as Record<string, unknown>;
+  const sanitizeRo = (memoryRo.sanitize ?? {}) as Record<string, unknown>;
+  const sanitizeAutoCfg = (sanitizeCfg.auto ?? {}) as Record<string, unknown>;
+  const sanitizeAutoRo = (sanitizeRo.auto ?? {}) as Record<string, unknown>;
 
   const embeddingCfg = (cfg.embedding ?? {}) as Record<string, unknown>;
   const embeddingRo = (ro.embedding ?? {}) as Record<string, unknown>;
@@ -667,6 +676,22 @@ function buildSettingCategories(
             { title: "git (poll)", value: "git", description: "Poll `git diff-index HEAD` for working-tree changes" },
           ],
           currentValue: (aiRo.watcher as string) ?? (aiCfg.watcher as string) ?? "chokidar",
+        },
+        {
+          path: ["openCode", "autoIndex", "idleMinutes"],
+          label: "Idle gate (minutes, 0 = off)",
+          type: "number",
+          currentValue: (aiRo.idleMinutes as number) ?? (aiCfg.idleMinutes as number) ?? 2,
+        },
+        {
+          path: ["openCode", "autoIndex", "onActivity"],
+          label: "Mid-pass behavior when a session resumes",
+          type: "string",
+          options: [
+            { title: "abort (pause at file boundary)", value: "abort", description: "Stop the running pass at the next file boundary; backlog re-runs when idle (default)" },
+            { title: "finish (let it complete)", value: "finish", description: "Let the current pass complete; only new passes are gated" },
+          ],
+          currentValue: (aiRo.onActivity as string) ?? (aiCfg.onActivity as string) ?? "abort",
         },
       ],
     },
@@ -831,6 +856,72 @@ function buildSettingCategories(
           label: "Session-end extraction",
           type: "boolean",
           currentValue: (memoryRo.sessionEndExtraction as boolean) ?? (memoryCfg.sessionEndExtraction as boolean) ?? true,
+        },
+      ],
+    },
+    {
+      id: "sanitize",
+      label: "Quirk Sanitize",
+      description: "Clean outdated experiential memory — low confidence, near-duplicates, dead sourceRefs (`/quirk sanitize`, CLI, opt-in idle auto pass)",
+      entries: [
+        {
+          path: ["memory", "sanitize", "enabled"],
+          label: "Apply allowed",
+          type: "boolean",
+          currentValue: (sanitizeRo.enabled as boolean) ?? (sanitizeCfg.enabled as boolean) ?? true,
+        },
+        {
+          path: ["memory", "sanitize", "action"],
+          label: "Action on applied findings",
+          type: "string",
+          options: [
+            { title: "delete (tombstone)", value: "delete", description: "Remove the quirk via durable tombstone — embedder-free (default)" },
+            { title: "reduce (halve confidence)", value: "reduce", description: "Soften instead of delete; needs a live embedder, next run may delete" },
+            { title: "report (never mutate)", value: "report", description: "Preview only, even with apply" },
+          ],
+          currentValue: (sanitizeRo.action as string) ?? (sanitizeCfg.action as string) ?? "delete",
+        },
+        {
+          path: ["memory", "sanitize", "deleteBelowConfidence"],
+          label: "Outdated at/below confidence",
+          type: "number",
+          currentValue: (sanitizeRo.deleteBelowConfidence as number) ?? (sanitizeCfg.deleteBelowConfidence as number) ?? 0.5,
+        },
+        {
+          path: ["memory", "sanitize", "duplicateSimilarity"],
+          label: "Duplicate similarity threshold",
+          type: "number",
+          currentValue: (sanitizeRo.duplicateSimilarity as number) ?? (sanitizeCfg.duplicateSimilarity as number) ?? 0.85,
+        },
+        {
+          path: ["memory", "sanitize", "protectTags"],
+          label: "Protected tags (JSON array)",
+          type: "json",
+          currentValue: (sanitizeRo.protectTags as Record<string, unknown>) ?? (sanitizeCfg.protectTags as Record<string, unknown>) ?? [],
+        },
+        {
+          path: ["memory", "sanitize", "auto", "enabled"],
+          label: "Auto-sanitize while idle",
+          type: "boolean",
+          currentValue: (sanitizeAutoRo.enabled as boolean) ?? (sanitizeAutoCfg.enabled as boolean) ?? false,
+        },
+        {
+          path: ["memory", "sanitize", "auto", "idleMinutes"],
+          label: "Auto idle threshold (minutes)",
+          type: "number",
+          currentValue: (sanitizeAutoRo.idleMinutes as number) ?? (sanitizeAutoCfg.idleMinutes as number) ?? 15,
+        },
+        {
+          path: ["memory", "sanitize", "auto", "minIntervalHours"],
+          label: "Auto cooldown (hours)",
+          type: "number",
+          currentValue: (sanitizeAutoRo.minIntervalHours as number) ?? (sanitizeAutoCfg.minIntervalHours as number) ?? 24,
+        },
+        {
+          path: ["memory", "sanitize", "auto", "maxDeletionsPerRun"],
+          label: "Auto cap per run",
+          type: "number",
+          currentValue: (sanitizeAutoRo.maxDeletionsPerRun as number) ?? (sanitizeAutoCfg.maxDeletionsPerRun as number) ?? 25,
         },
       ],
     },
