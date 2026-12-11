@@ -43,6 +43,7 @@ import { createSessionLogger, type SessionLogger } from "./eval/session-logger.j
 import { countTokens } from "./eval/token-counter.js";
 import { checkForUpdate, getCurrentVersion, installLatestUpdate, type UpdateInfo } from "./core/version-check.js";
 import { loadAutoUpdateState, saveAutoUpdateState, shouldAttemptInstall } from "./core/auto-update-state.js";
+import { hasNotifiedUpdate, markUpdateNotified } from "./core/update-notice-state.js";
 import { destroyAllPooledConnections } from "./embedder/http.js";
 import { listQuirks, lintQuirks, recallQuirks, reconcileQuirks, addQuirk, listToolErrorQuirks, type QuirkStoreDeps } from "./quirks/quirk-store.js";
 import type { Quirk } from "./quirks/types.js";
@@ -116,8 +117,6 @@ const ragStores = new Map<string, { close: () => Promise<void> }>();
 const pendingUpdateInfo = new Map<string, UpdateInfo>();
 /** Workspace directories that have already been prompted about an update this session. */
 const notifiedUpdateDirs = new Set<string>();
-/** Pending "restart needed" notice after a background auto-install. */
-const pendingRestartNotice = new Map<string, { fromVersion: string; toVersion: string }>();
 
 /** Guard flag to prevent re-entrant shutdown. */
 let shutdownRegistered = false;
@@ -134,7 +133,6 @@ async function shutdownPluginResources(): Promise<void> {
   }
   configCache.clear();
   pendingUpdateInfo.clear();
-  pendingRestartNotice.clear();
   notifiedUpdateDirs.clear();
   destroyAllPooledConnections();
 }
@@ -1834,11 +1832,16 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
       }
 
       // Inject a one-time update prompt so the agent asks the user to install.
-      // Fires only once per workspace per session to avoid nagging on every turn.
+      // This fires ONLY for a version that is NOT installed yet, and only once
+      // per version per workspace: the in-memory guard covers this process,
+      // the persisted notice state (`.update-notice-state.json`, recorded
+      // below at injection time) survives restarts and plugin reloads, which
+      // previously re-armed the prompt on every startup.
       const updateInfo = pendingUpdateInfo.get(options.worktree);
       if (updateInfo && !notifiedUpdateDirs.has(options.worktree)) {
         notifiedUpdateDirs.add(options.worktree);
         pendingUpdateInfo.delete(options.worktree);
+        markUpdateNotified(options.storePath, updateInfo.latestVersion);
         output.system.unshift(
           `A newer OpenCodeRAG version is available: ${updateInfo.currentVersion} → ${updateInfo.latestVersion}. ` +
           `At the very start of your next response, briefly tell the user a new version is available and ask whether ` +
@@ -1847,18 +1850,11 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
         );
       }
 
-      // Inject a one-time "restart needed" notice after a background auto-install.
-      // Fires only once per workspace per session, mirroring the notify-only pattern above.
-      const restartInfo = pendingRestartNotice.get(options.worktree);
-      if (restartInfo && !notifiedUpdateDirs.has(options.worktree + ":restart")) {
-        notifiedUpdateDirs.add(options.worktree + ":restart");
-        pendingRestartNotice.delete(options.worktree);
-        output.system.unshift(
-          `OpenCodeRAG was automatically updated from v${restartInfo.fromVersion} to v${restartInfo.toVersion} ` +
-          `in the background. At the very start of your next response, tell the user the update was installed ` +
-          `and ask them to restart OpenCode to load the new version. Do not mention this notice again.`,
-        );
-      }
+      // Deliberately NO "update was installed, please restart" chat notice
+      // after a background auto-install: an installed version is not
+      // chat-worthy. The install is recorded in the debug log
+      // (`Auto-installed vX → vY`) only. Only a newer version that is NOT
+      // installed yet surfaces in chat, exactly once (above).
 
       // Inject documentation mode system prompt if enabled
       const docMode = getEffectiveCfg().documentationMode;
@@ -2589,7 +2585,6 @@ export const ragPlugin: Plugin = async (
   // snapshot for the lifetime of the (long-lived, shared) OpenCode service —
   // a config edit was then never picked up, not even by `getEffectiveCfg()`.
   pendingUpdateInfo.delete(input.directory);
-  pendingRestartNotice.delete(input.directory);
   notifiedUpdateDirs.delete(input.directory);
   // Clean up idle HTTP sockets from previous provider connections
   destroyAllPooledConnections();
@@ -2796,10 +2791,8 @@ export const ragPlugin: Plugin = async (
           installLatestUpdate({ verbose: false })
             .then((result: import("./core/version-check.js").InstallUpdateResult) => {
               if (result.success && result.toVersion && result.toVersion !== currentVersion) {
-                pendingRestartNotice.set(input.directory, {
-                  fromVersion: currentVersion,
-                  toVersion: result.toVersion,
-                });
+                // No chat notice for a successful install (see the system
+                // transform): "vX is installed" must not appear in chat.
                 saveAutoUpdateState(storePath, {
                   lastAttemptAt: Date.now(),
                   lastAttemptedVersion: info.latestVersion,
@@ -2828,6 +2821,14 @@ export const ragPlugin: Plugin = async (
                 consecutiveFailures: (existing?.consecutiveFailures ?? 0) + 1,
               });
             });
+        } else if (hasNotifiedUpdate(storePath, info.latestVersion)) {
+          // This exact not-yet-installed version was already surfaced in an
+          // earlier session (persisted state) — the notice fires only once
+          // per version, not on every startup until it gets installed.
+          appendDebugLog(logFilePath, {
+            scope: "updater",
+            message: `Update notice already shown for v${info.latestVersion}; suppressing repeat`,
+          }, logLevel);
         } else {
           // Notify-only: surface as a one-time agent prompt
           pendingUpdateInfo.set(input.directory, info);

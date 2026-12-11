@@ -712,13 +712,13 @@ agent to inform you and offer to install it via `opencode-rag update`.
 | Option | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Check for updates on plugin startup and prompt to install |
-| `autoInstall` | `false` | Automatically install the update in the background instead of asking. When true, the plugin runs `npm install -g` and re-syncs the runtime on startup without prompting. A one-time "restart needed" notice is added to the system prompt. |
+| `autoInstall` | `false` | Automatically install the update in the background instead of asking. When true, the plugin runs `npm install -g` and re-syncs the runtime on startup without prompting. A successful install is recorded in the debug log only — it never appears in chat. |
 | `cooldownMs` | `3600000` | Minimum time (ms) between auto-install attempts for the same version. Prevents re-installing on every plugin reload. |
 | `maxConsecutiveFailures` | `3` | Back off after this many consecutive auto-install failures within the cooldown window. Reset on success. |
 
-When `autoInstall` is `false` (default), the plugin checks GitHub Releases API for new versions on startup. If an update is available, a notification is added to the system prompt. You can then run `npm update -g opencode-rag-plugin && opencode-rag setup` to install the update.
+When `autoInstall` is `false` (default), the plugin checks GitHub Releases API for new versions on startup. If an update is available (i.e. the newer version is **not installed yet**), a notification is added to the system prompt — exactly once per version: the shown version is persisted in `.update-notice-state.json` in the store path, so restarts and plugin reloads do not re-surface it. You can then run `npm update -g opencode-rag-plugin && opencode-rag setup` to install the update.
 
-When `autoInstall` is `true`, the install runs silently in the background on startup. A cooldown file (`.auto-update-state.json`) in the store path prevents redundant attempts. After a successful install, a one-time "restart needed" prompt is added to the system transform hook.
+When `autoInstall` is `true`, the install runs silently in the background on startup. A cooldown file (`.auto-update-state.json`) in the store path prevents redundant attempts. After a successful install there is **no chat notice** ("vX is installed" never appears in chat); the install is recorded in the debug log only.
 
 ### `logging`
 
