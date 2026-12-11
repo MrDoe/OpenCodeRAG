@@ -1,9 +1,11 @@
 /**
- * @fileoverview Quirk command — manage experiential agent memory (add, list, rm, lint).
+ * @fileoverview Quirk command — manage experiential agent memory
+ * (add, update, list, rm, lint, sanitize, test).
  */
 import type { Command } from "commander";
 import { resolveCliContext, cleanupContext, logCliInfo, logCliError, c } from "../format.js";
-import { addQuirk, listQuirks, lintQuirks, recallQuirks, removeQuirk, updateQuirk } from "../../quirks/quirk-store.js";
+import { addQuirk, listQuirks, lintQuirks, recallQuirks, removeQuirk, updateQuirk, sanitizeQuirks, formatSanitizeFindings } from "../../quirks/quirk-store.js";
+import { collectSanitizeEvidence } from "../../quirks/auto-sanitize.js";
 
 /**
  * Register the `quirk` command on the given Commander program.
@@ -159,6 +161,48 @@ export function registerQuirkCommand(program: Command): void {
         await cleanupContext(ctx);
       } catch (err) {
         logCliError(resolveLogPath(), "quirk lint", `Failed to lint quirks: ${(err as Error).message}`, err);
+        process.exit(1);
+      }
+    });
+
+  quirkCmd
+    .command("sanitize")
+    .description("Find outdated quirks (low confidence, near-duplicates, dead sourceRefs, contradiction candidates); --apply removes the deterministic ones")
+    .option("--apply", "mutate: tombstone (or reduce, per memory.sanitize.action) the deterministic findings")
+    .option("--no-evidence", "skip the git/wiki contradiction walk")
+    .option("-c, --config <path>", "path to config file")
+    .action(async (options: Record<string, unknown>) => {
+      try {
+        const ctx = await resolveCliContext(options, resolveLogPath());
+        const { config, embedder, store, keywordIndex } = ctx;
+        const san = config.memory?.sanitize;
+        const deps = { embedder, store, keywordIndex: keywordIndex!, cfg: config, storePath: ctx.storePath, flushState: () => ctx.stateSync?.flush(["quirks"]) ?? Promise.resolve() };
+        const quirksPre = await listQuirks(deps);
+        // The CLI runs at the workspace root; a non-git checkout simply
+        // yields no commit evidence (the signal degrades, the run proceeds).
+        const evidence = options.evidence === false
+          ? {
+              commitTouches: null as null,
+              wikiMatches: () => [] as { pageId: string; title: string; lastReviewedRaw?: string }[],
+            }
+          : collectSanitizeEvidence(process.cwd(), quirksPre, config);
+        if (options.apply && san?.enabled === false) {
+          logCliError(resolveLogPath(), "quirk sanitize", "--apply is disabled: memory.sanitize.enabled is false in the config");
+          await cleanupContext(ctx);
+          process.exit(1);
+        }
+        const result = await sanitizeQuirks(deps, {
+          apply: options.apply === true,
+          worktree: process.cwd(),
+          commitTouches: evidence.commitTouches,
+          wikiMatches: evidence.wikiMatches,
+        });
+        for (const line of formatSanitizeFindings(result, options.apply === true)) {
+          logCliInfo(ctx.logFilePath, "quirk sanitize", line);
+        }
+        await cleanupContext(ctx);
+      } catch (err) {
+        logCliError(resolveLogPath(), "quirk sanitize", `Failed to sanitize quirks: ${(err as Error).message}`, err);
         process.exit(1);
       }
     });

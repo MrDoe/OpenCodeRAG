@@ -43,7 +43,6 @@ import {
   scaffoldWorkspace,
 } from "../workspace.js";
 import { destroyAllPooledConnections } from "../../embedder/http.js";
-import { launchSetupConfigUi, shouldLaunchSetupUi } from "../setup-ui.js";
 import {
   getGlobalPluginDir,
   installGlobalPlugin,
@@ -112,9 +111,8 @@ export function registerSetupCommand(program: Command): void {
       "    Use --reconfigure to re-open the wizard, or pass flags for scripted setups.\n" +
       "  - Updating: use 'opencode-rag update' to install a newer release.\n" +
       "  - Troubleshooting: use --check to inspect the runtime, or --force to reinstall.\n" +
-      "\nAfter an interactive run the web UI opens on the Configuration page so the\n" +
-      "generated settings can be reviewed; press Ctrl+C there to finish. Use --no-ui\n" +
-      "to keep setup headless.\n" +
+      "\nThe web UI is never opened automatically — setup always returns to the CLI.\n" +
+      "Run `opencode-rag ui` for the dashboard (Configuration view: #config).\n" +
       "\nProvider/model settings are written to the global config\n" +
       "(~/.config/opencode/opencode-rag.json); feature toggles to the workspace\n" +
       "config (.opencode/opencode-rag.json).\n",
@@ -148,7 +146,7 @@ export function registerSetupCommand(program: Command): void {
     .option("--skip-runtime [on|off]", "skip the machine-level runtime install (workspace setup only)")
     .option("--workspace-plugin", "install the plugin into this workspace instead of the global config")
     .option("--no-index", "do not offer to build the search index after setup")
-    .option("--no-ui", "do not open the web UI Configuration page after setup")
+    .option("--no-ui", "deprecated no-op: the web UI is never opened automatically after setup")
     .action(async (options: SetupOptions) => {
       await runSetup(options);
     });
@@ -496,15 +494,14 @@ async function runSetup(rawOptions: SetupOptions): Promise<void> {
   console.log(`\n  ${c.dim("Next steps:")}`);
   console.log(`  ${c.dim("  1. Restart OpenCode if it is running")}`);
   console.log(`  ${c.dim("  2. Run `opencode-rag index` to build the search index")}`);
+  console.log(`  ${c.dim("  3. Optional: `opencode-rag ui` opens the web dashboard (Configuration view: #config)")}`);
   checkOpenCodeRunning();
 
-  // Interactive runs hand off to the Configuration page so the generated
-  // settings can be reviewed immediately; the process stays alive until the
-  // user presses Ctrl+C. Never in scripted (`-y`) or failed runs.
-  if ((process.exitCode ?? 0) === 0 && shouldLaunchSetupUi(options)) {
-    await launchSetupConfigUi(process.cwd());
-  }
-
+  // The Configuration UI is deliberately NOT opened automatically anymore:
+  // the old hand-off kept this process alive until Ctrl+C, which lingered as
+  // an orphaned UI server when the terminal was abandoned. Setup always
+  // returns to the CLI; the dashboard is one explicit command away
+  // (user directive, 07.12.2026).
   console.log();
 }
 

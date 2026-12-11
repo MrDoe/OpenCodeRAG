@@ -34,8 +34,10 @@
  * - The read-tool override keeps its V1 execute contract (args + sessionID).
  */
 
+import path from "node:path";
 import { loadWorkspaceConfig, resolveConfigPaths } from "../core/config.js";
 import { autoScaffoldWorkspace } from "../core/auto-scaffold.js";
+import { appendDebugLog } from "../core/fileLogger.js";
 import { ragPlugin, RAG_TOOL_NAMES } from "../plugin.js";
 import {
   createShellGuardForDirectory,
@@ -336,24 +338,71 @@ export function zodShapeToJsonSchema(shape: Record<string, unknown>): Record<str
 }
 
 /**
+ * Recursively strip values the OpenCode V2 host cannot persist in a tool
+ * result's `metadata`: the schema validates it as an index signature of
+ * `string -> JSON value`, so an `undefined` (or function/symbol/bigint)
+ * anywhere — top level OR nested — fails the decode with
+ * `Schema validation failed ... InvalidType` at pointer
+ * `["metadata"][<key>]`, aborts the session drain, and the tool result
+ * never reaches the client (measured live 2026-12-08: `add_quirk` without
+ * `quirkType`, `get_file_skeleton`/`read` with `filePath` absent).
+ * Mirrors `JSON.stringify` semantics exactly — object keys with such
+ * values are dropped, array holes become `null` (indices preserved) — so
+ * sanitized metadata round-trips through strict JSON unchanged. Metadata
+ * is plain data by convention (string/number/boolean/array/object), so
+ * no cycle guard. Exported for tests.
+ */
+export function jsonSafeMetadata<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((v) => (isJsonUnsafe(v) ? null : jsonSafeMetadata(v))) as unknown as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (isJsonUnsafe(v)) continue;
+      out[key] = jsonSafeMetadata(v);
+    }
+    return out as unknown as T;
+  }
+  return value;
+}
+
+function isJsonUnsafe(v: unknown): boolean {
+  return v === undefined || typeof v === "function" || typeof v === "symbol" || typeof v === "bigint";
+}
+
+/**
  * Convert a V1 tool definition (from `@opencode-ai/plugin/tool`) into a V2
  * tool definition. V1 executors return `{ title, output, metadata }`; V2
- * results carry `content`/`output`/`metadata`.
+ * results carry `content`/`output`/`metadata`. The metadata additionally
+ * passes `jsonSafeMetadata`, so what reaches the host is strict-JSON-safe.
  *
  * @param codemode - When false (default) the tool is exposed directly to the
  *   agent; when true it is only reachable through the Code Mode `execute`
  *   runtime. Without an explicit `codemode: false` OpenCode v2 (2.0.x) folds
  *   plugin tools into the Code Mode catalog, so every RAG tool would be
  *   unusable outside `execute`.
+ *
+ * The wrapper is a hard error boundary: a rejected `execute` promise leaves
+ * the plugin process and reaches the host's tool runtime, where — depending
+ * on version and call site — it can abort the whole session execution (the
+ * same blast radius as the host's own `Schema validation failed` throw,
+ * which OpenCode raises from effect-Schema decode/assert without a per-call
+ * catch on every path). So any failure is converted into an ordinary tool
+ * error the model can read and act on. Exported for tests.
  */
-function v1ToolToV2(name: string, def: {
+export function v1ToolToV2(name: string, def: {
   description?: string;
   args?: Record<string, unknown>;
   execute?: (args: unknown, context?: { sessionID?: string }) => Promise<unknown>;
 }, codemode: boolean): V2Tool {
   const v1Result = (result: unknown): { content?: string; output?: unknown; metadata?: Record<string, unknown> } => {
     const r = result as { title?: string; output?: string; metadata?: Record<string, unknown> } | undefined;
-    const metadata = { ...(r?.metadata ?? {}) };
+    // The host's ToolState decode rejects `undefined` at any metadata key
+    // (top-level or nested) and aborts the session drain — guard the
+    // boundary once here so every V1 tool (incl. the read override) is
+    // covered regardless of what its executor returns. See jsonSafeMetadata.
+    const metadata = jsonSafeMetadata({ ...(r?.metadata ?? {}) });
     if (typeof r?.title === "string" && r.title.length > 0) metadata.title = r.title;
     return {
       content: typeof r?.output === "string" ? r.output : "",
@@ -370,7 +419,17 @@ function v1ToolToV2(name: string, def: {
       if (typeof fn !== "function") {
         return { content: "Tool executor unavailable", metadata: { tool: name } };
       }
-      return v1Result(await fn(input, context));
+      try {
+        return v1Result(await fn(input, context));
+      } catch (err) {
+        // Fail as the tool call, never as the session.
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          content: `Error: ${message}\n\nThe tool call failed; the session is unaffected. ` +
+            `Check the arguments against the tool schema and retry, or use a different tool.`,
+          metadata: { tool: name, error: true },
+        };
+      }
     },
   };
 }
@@ -436,8 +495,16 @@ export async function installShellGuard(
  * Run the V1 `ragPlugin` factory for the V2 context's location and register
  * all returned hooks as V2 transforms/hooks. Returns a cleanup function that
  * disposes every registration and aborts the event subscription.
+ *
+ * `factory` is a test seam: production callers pass nothing and get the real
+ * V1 factory; tests inject a failing or stub factory to exercise the inert
+ * setup and degraded-registration paths without booting the whole plugin.
  */
-export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise<void>> {
+export async function registerRagPluginV2(
+  ctx: V2Context,
+  factory: (input: unknown, options: unknown) => Promise<unknown> = (input, options) =>
+    ragPlugin(input as never, options as never),
+): Promise<() => Promise<void>> {
   // Global-plugin mode: make a fresh repository usable without a CLI run.
   // Create-only, never overwrites, respects `setup.autoScaffold`.
   try {
@@ -446,11 +513,26 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
     // Plugin load must never fail because scaffolding did.
   }
 
-  // The V1 factory only consumes `input.directory`; project/client/$ are unused.
-  const hooks = (await ragPlugin(
-    { directory: ctx.location.directory } as never,
-    ctx.options as never,
-  )) as Hooks;
+  // A rejected setup surfaces as a plugin-load error, and on the paths where
+  // the host treats load failures as fatal that costs the whole session —
+  // the same blast radius this file exists to avoid. A failed factory
+  // therefore degrades the plugin to inert for this session instead.
+  const logPath = path.join(ctx.location.directory, ".opencode", "opencode-rag.log");
+  let hooks: Hooks;
+  try {
+    hooks = (await factory(
+      { directory: ctx.location.directory },
+      ctx.options,
+    )) as Hooks;
+  } catch (err) {
+    appendDebugLog(logPath, {
+      scope: "setup",
+      message: "V1 factory failed — opencode-rag registers inert for this session",
+      error: err,
+      severity: "warn",
+    });
+    return async () => {};
+  }
 
   // Tool exposure: default to DIRECT tools (`codemode: false`), matching the
   // crosstalk plugin. OpenCode v2 (2.0.x) folds plugin tools without an
@@ -461,6 +543,30 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
   const codemode = typeof ctx.options?.codemode === "boolean" ? ctx.options.codemode : false;
 
   const registrations: V2Registration[] = [];
+
+  // Best-effort registration: one failed capability logs and degrades — it
+  // never rejects setup, because a rejected setup can stop the session.
+  // Pending registrations are tracked until they settle so cleanup disposes
+  // even those that resolved after setup returned (no load/unload leak).
+  const inFlight = new Set<Promise<void>>();
+  const tryRegister = (label: string, registration: Promise<V2Registration>): void => {
+    const settled = registration
+      .then((r) => {
+        registrations.push(r);
+      })
+      .catch((err) => {
+        appendDebugLog(logPath, {
+          scope: "setup",
+          message: `${label} failed — degraded for this session`,
+          error: err,
+          severity: "warn",
+        });
+      });
+    inFlight.add(settled);
+    void settled.then(() => {
+      inFlight.delete(settled);
+    });
+  };
 
   // Explore keeps its RAG tool grant across reloads; opt out via
   // `openCode.exploreAgentTools: false` in opencode-rag.json.
@@ -482,12 +588,14 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
   }>;
   const toolEntries = Object.entries(toolDefs);
   if (toolEntries.length > 0) {
-    const registration = await ctx.tool.transform((editor) => {
-      for (const [name, def] of toolEntries) {
-        editor.add(v1ToolToV2(name, def, codemode));
-      }
-    });
-    registrations.push(registration);
+    void tryRegister(
+      "tool registration",
+      ctx.tool.transform((editor) => {
+        for (const [name, def] of toolEntries) {
+          editor.add(v1ToolToV2(name, def, codemode));
+        }
+      }),
+    );
   }
 
   // ── shell guard (V2-only permission evaluate hook) ───────────────────────
@@ -527,20 +635,22 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
   // runs the V1 handler, and writes the (possibly replaced) text back.
   const chatMessageHook = hooks["chat.message"];
   if (chatMessageHook) {
-    const registration = await ctx.session.hook("prompt", async (event) => {
-      const text = event.prompt.text;
-      if (!text || text.length === 0) return;
-      const parts: Array<{ type: string; text: string }> = [{ type: "text", text }];
-      const output = { message: { parts }, parts };
-      try {
-        await chatMessageHook({ sessionID: event.sessionID } as never, output as never);
-      } catch {
-        // Non-critical — must never throw
-      }
-      const first = (output as { parts?: Array<{ text?: string }> }).parts?.[0];
-      if (typeof first?.text === "string") event.prompt.text = first.text;
-    });
-    registrations.push(registration);
+    void tryRegister(
+      "prompt hook registration",
+      ctx.session.hook("prompt", async (event) => {
+        const text = event.prompt.text;
+        if (!text || text.length === 0) return;
+        const parts: Array<{ type: string; text: string }> = [{ type: "text", text }];
+        const output = { message: { parts }, parts };
+        try {
+          await chatMessageHook({ sessionID: event.sessionID } as never, output as never);
+        } catch {
+          // Non-critical — must never throw
+        }
+        const first = (output as { parts?: Array<{ text?: string }> }).parts?.[0];
+        if (typeof first?.text === "string") event.prompt.text = first.text;
+      }),
+    );
   }
 
   // ── context hook (V1 `experimental.chat.system.transform`) ──────────────
@@ -548,22 +658,24 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
   // ordering by unshifting in reverse iteration order.
   const systemTransformHook = hooks["experimental.chat.system.transform"];
   if (systemTransformHook) {
-    const registration = await ctx.session.hook("context", async (event) => {
-      const output: { system: string[] } = { system: [] };
-      try {
-        await systemTransformHook(
-          { sessionID: event.sessionID, agent: event.agent, tools: event.tools } as never,
-          output as never,
-        );
-      } catch {
-        // Non-critical — must never throw
-      }
-      const lines = output.system ?? [];
-      for (let i = lines.length - 1; i >= 0; i--) {
-        event.system.unshift({ type: "text", text: lines[i]! });
-      }
-    });
-    registrations.push(registration);
+    void tryRegister(
+      "context hook registration",
+      ctx.session.hook("context", async (event) => {
+        const output: { system: string[] } = { system: [] };
+        try {
+          await systemTransformHook(
+            { sessionID: event.sessionID, agent: event.agent, tools: event.tools } as never,
+            output as never,
+          );
+        } catch {
+          // Non-critical — must never throw
+        }
+        const lines = output.system ?? [];
+        for (let i = lines.length - 1; i >= 0; i--) {
+          event.system.unshift({ type: "text", text: lines[i]! });
+        }
+      }),
+    );
   }
 
   // ── tool.execute.before ──────────────────────────────────────────────────
@@ -571,22 +683,24 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
   // inputs (and, e.g., time a call) before it runs. Previously dropped.
   const toolBeforeHook = hooks["tool.execute.before"];
   if (toolBeforeHook) {
-    const registration = await ctx.tool.hook("execute.before", async (event) => {
-      try {
-        const ev = event as V2ToolExecuteBeforeEvent;
-        await toolBeforeHook(
-          {
-            sessionID: ev.sessionID,
-            tool: ev.tool,
-            callID: ev.id,
-          } as never,
-          { args: (ev.input ?? {}) as Record<string, unknown> } as never,
-        );
-      } catch {
-        // Non-critical — must never throw
-      }
-    });
-    registrations.push(registration);
+    void tryRegister(
+      "tool.execute.before registration",
+      ctx.tool.hook("execute.before", async (event) => {
+        try {
+          const ev = event as V2ToolExecuteBeforeEvent;
+          await toolBeforeHook(
+            {
+              sessionID: ev.sessionID,
+              tool: ev.tool,
+              callID: ev.id,
+            } as never,
+            { args: (ev.input ?? {}) as Record<string, unknown> } as never,
+          );
+        } catch {
+          // Non-critical — must never throw
+        }
+      }),
+    );
   }
 
   // ── tool.execute.after ───────────────────────────────────────────────────
@@ -596,13 +710,21 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
   // failed tool calls. Previously the error branch was silently dropped.
   const toolAfterHook = hooks["tool.execute.after"];
   if (toolAfterHook) {
-    const registration = await ctx.tool.hook("execute.after", async (event) => {
+    const afterReg = ctx.tool.hook("execute.after", async (event) => {
       try {
         const ev = event as V2ToolExecuteAfterEvent;
-        const isError = ev.status === "error";
         const result = ev.result as
-          | { output?: unknown; content?: string | unknown[]; metadata?: unknown }
+          | { output?: unknown; content?: string | unknown[]; metadata?: unknown; error?: unknown; message?: unknown }
           | undefined;
+        // The execute boundary turns an internal plugin-tool throw into a
+        // COMPLETED result carrying `metadata.error = true` (strict boolean
+        // — read-override's `metadata.error = <string message>` stays the
+        // completed path it always was). Re-flag it as an error branch here
+        // so the tool-error quirk pipeline keeps seeing plugin-tool failures
+        // even though the host only reports `completed`.
+        const wrapperError =
+          (result?.metadata as { error?: unknown } | undefined)?.error === true;
+        const isError = ev.status === "error" || wrapperError;
         // The COMPLETED branch carries its text as an ARRAY of content parts
         // (measured live 2026-10-21: the shell tool returns one text part
         // per line plus a separate `Exited with code N` part). Reading only
@@ -610,7 +732,11 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
         // — a JSON blob that does NOT contain the failure marker, so nothing
         // downstream could see it. Join the text parts instead.
         const outputText = isError
-          ? extractToolErrorText(ev as never)
+          ? wrapperError && ev.status !== "error"
+            ? extractContentText(result?.content) ??
+              extractStructuredOutput(result?.output) ??
+              (typeof result?.content === "string" ? result.content : "")
+            : extractToolErrorText(ev as never)
           : extractContentText(result?.content) ??
             extractStructuredOutput(result?.output) ??
             (result?.output !== undefined ? JSON.stringify(result.output) : "");
@@ -634,7 +760,7 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
         // Non-critical — must never throw
       }
     });
-    registrations.push(registration);
+    void tryRegister("tool.execute.after registration", afterReg);
   }
 
   // ── event subscription (V1 `event`) ─────────────────────────────────────
@@ -660,6 +786,9 @@ export async function registerRagPluginV2(ctx: V2Context): Promise<() => Promise
   }
 
   return async () => {
+    // Let in-flight registrations land first, then dispose everything —
+    // a registration that resolved after setup() returned must not leak.
+    await Promise.allSettled([...inFlight]);
     for (const registration of registrations.reverse()) {
       try {
         await registration.dispose();

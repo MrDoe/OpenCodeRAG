@@ -14,6 +14,13 @@ export interface WatchPassScheduler {
   notifyChange(changedPaths?: string[]): void;
   /** Resolves once the current pass (if any) finishes and no further passes are pending. */
   waitForIdle(): Promise<void>;
+  /**
+   * True when work exists or is in flight: a running pass, a pending timer, a
+   * queued rerun, an IDLE-GATED deferral, or an undrained path backlog. The
+   * watcher's watchdog polls this to re-arm a deferred pass the moment the
+   * sessions go idle again.
+   */
+  hasPending(): boolean;
   /** Shut down the scheduler, cancelling any pending pass. */
   close(): void;
 }
@@ -36,17 +43,28 @@ export function createWatchPassScheduler(
   runPass: (filterPaths?: string[]) => Promise<void>,
   onError: (error: unknown) => void,
   debounceMs: number = 300,
+  /**
+   * Idle gate (optional). Called before a scheduled pass runs; when it
+   * returns true the pass is DEFERRED: the backlog is preserved untouched,
+   * nothing is re-armed, and `hasPending()` stays true so the watcher's
+   * watchdog can wake the scheduler with a fresh `notifyChange()` at the
+   * idle boundary. This is what makes the indexer "only act while sessions
+   * are idle" — a burst of edits during a working session coalesces into
+   * ONE pass when the session finally goes quiet.
+   */
+  shouldDefer?: () => boolean,
 ): WatchPassScheduler {
   let timer: NodeJS.Timeout | null = null;
   let running = false;
   let rerunRequested = false;
   let closed = false;
+  let deferred = false;
   let fullPassRequested = false;
   const pendingPaths = new Set<string>();
   const waiters: Array<() => void> = [];
 
-  function resolveWaiters(): void {
-    if (running || timer || rerunRequested) return;
+  function resolveWaiters(force = false): void {
+    if (!force && (running || timer || rerunRequested || deferred)) return;
     while (waiters.length > 0) {
       waiters.shift()?.();
     }
@@ -67,6 +85,11 @@ export function createWatchPassScheduler(
       rerunRequested = true;
       return;
     }
+    if (shouldDefer?.()) {
+      deferred = true; // backlog intact — the watchdog re-arms on idle
+      return;
+    }
+    deferred = false;
 
     // Drain accumulated paths before running
     const paths = fullPassRequested ? undefined : (pendingPaths.size > 0 ? [...pendingPaths] : undefined);
@@ -82,7 +105,8 @@ export function createWatchPassScheduler(
       running = false;
       if (rerunRequested) {
         rerunRequested = false;
-        schedule();
+        if (shouldDefer?.()) deferred = true;
+        else schedule();
       }
       resolveWaiters();
     }
@@ -103,12 +127,15 @@ export function createWatchPassScheduler(
       schedule();
     },
     waitForIdle() {
-      if (!running && !timer && !rerunRequested) {
+      if (!running && !timer && !rerunRequested && !deferred) {
         return Promise.resolve();
       }
       return new Promise((resolve) => {
         waiters.push(resolve);
       });
+    },
+    hasPending() {
+      return running || timer !== null || rerunRequested || deferred || fullPassRequested || pendingPaths.size > 0;
     },
     close() {
       closed = true;
@@ -116,7 +143,7 @@ export function createWatchPassScheduler(
         clearTimeout(timer);
         timer = null;
       }
-      resolveWaiters();
+      resolveWaiters(true);
     },
   };
 }

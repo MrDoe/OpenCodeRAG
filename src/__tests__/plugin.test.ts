@@ -1275,6 +1275,64 @@ describe("ragPlugin", () => {
     assert.match(block!, /Unknown tool/);
   });
 
+  it("toasts the user once when the frozen tool-gotcha block is first injected", async () => {
+    const store = new InMemoryVectorStore();
+    const keywordIndex = new KeywordIndex();
+    const embedder: EmbeddingProvider = {
+      name: "test",
+      embed: async (texts) => texts.map(() => [0.1, 0.2, 0.3, 0.4]),
+    };
+    const toasts: { body?: { message?: string; variant?: string } }[] = [];
+    // Structural mock of the SDK client's toast surface (client.tui.showToast).
+    const client = {
+      tui: {
+        showToast: async (opts: unknown) => {
+          toasts.push(opts as { body?: { message?: string; variant?: string } });
+          return true;
+        },
+      },
+    };
+    const cfg = makeConfig({
+      memory: { ...DEFAULT_CONFIG.memory, enabled: true, autoInject: false, toolErrorProactiveInject: true },
+    });
+    const { dependencies } = makeDependencies([], 1);
+    const storePath = "memory://gotcha-toast-1";
+    const hooks = createRagHooks({
+      cfg,
+      storePath,
+      logFilePath: path.join(tmpdir(), "opencode-rag.log"),
+      store,
+      embedder,
+      keywordIndex,
+      dependencies,
+      worktree: testWorktree,
+      client: client as never,
+    });
+
+    const qDeps = { embedder, store, keywordIndex, cfg, storePath };
+    await addQuirk(qDeps, {
+      content: "Tool `write` failed: Unknown tool 'write'",
+      quirkType: "gotcha",
+      tags: ["tool-error", "auto-created", "tool:write", "cause:unknown-tool"],
+      confidence: 0.6,
+    });
+
+    const systemHook = hooks["experimental.chat.system.transform"];
+    assert.ok(systemHook);
+    const input = {
+      sessionID: "session-toast",
+      model: { providerID: "test", modelID: "test" },
+      tools: { write: { description: "write", input: {} } },
+    };
+    await systemHook?.(input as never, { system: [] as string[] } as never);
+    // Second request in the same session: the block is frozen — no second toast.
+    await systemHook?.(input as never, { system: [] as string[] } as never);
+
+    assert.equal(toasts.length, 1, "the toast fires once per session, not once per request");
+    assert.match(toasts[0]!.body?.message ?? "", /gotcha/i);
+    assert.equal(toasts[0]!.body?.variant, "info");
+  });
+
   it("does not inject a gotcha for a tool the session cannot call", async () => {
     const store = new InMemoryVectorStore();
     const keywordIndex = new KeywordIndex();

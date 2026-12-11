@@ -412,6 +412,36 @@ opencode-rag quirk lint [options]
 |---|---|---|
 | `-c, --config <path>` | auto-detected | Path to config file |
 
+#### `quirk sanitize`
+
+Find outdated quirks — low confidence (at/below the floor, so never recalled anyway), greedy near-duplicate supersession, dead `sourceRef` files, and contradiction candidates (the sourceRef was committed after the quirk, or a wiki page covering the same source/tags was reviewed later). Without `--apply` this is a pure dry-run. With it, the three deterministic signals are mutated (tombstone by default; `memory.sanitize.action` selects `delete`/`reduce`/`report`) via the same durable deletion path as `delete_quirk`; contradiction candidates are **always report-only** — judging them belongs to the agent. Honors `memory.sanitize.protectTags` and refuses to mutate anything when `memory.sanitize.enabled` is `false`.
+
+```bash
+opencode-rag quirk sanitize [options]
+```
+
+**Options:**
+| Flag | Default | Description |
+|---|---|---|
+| `--apply` | off | Mutate deterministic findings; without it the run is a preview |
+| `--no-evidence` | evidence on | Skip the git/wiki contradiction walk (non-git workspaces degrade automatically) |
+| `-c, --config <path>` | auto-detected | Path to config file |
+
+**Example:**
+```bash
+$ opencode-rag quirk sanitize
+Sanitize preview (dry-run) — 3 finding(s) on 41 quirks, nothing mutated:
+**low-confidence** (1)
+- `quirk:9f2c…` npm needs --legacy-peer-deps …
+  _confidence 40% ≤ 50% (never recalled anyway)_
+...
+
+$ opencode-rag quirk sanitize --apply
+Sanitize applied — 2 removed, 0 reduced, 1 reported (3 findings, 41 scanned):
+```
+
+The slash-command twin is `/quirk sanitize` [`apply`]; the opt-in background variant is `memory.sanitize.auto` (see [Plugin guide](plugin.md#9-quirk-memory-experiential-memory)).
+
 #### `quirk test`
 
 Test whether a quirk with similar content already exists. Uses semantic search to find matching quirks and reports whether one has been appended before.
@@ -526,7 +556,7 @@ opencode-rag setup [options]
 | `--skip-runtime` | `false` | Workspace setup only (no machine-level runtime install) |
 | `--workspace-plugin` | `false` | Install the plugin into this workspace instead of the global config |
 | `--no-index` | — | Do not offer to build the index after setup |
-| `--no-ui` | — | Do not open the Web UI Configuration page after setup |
+| `--no-ui` | — | Deprecated no-op (kept for CLI compatibility): the Web UI is never opened automatically after setup |
 
 `--skip-install`, `--skip-health-check` and `--skip-runtime` accept an optional value (`--skip-health-check=false`, `--skip-install off`), like the `[on|off]` toggles.
 
@@ -568,7 +598,7 @@ Every question has a default taken from the current configuration, so pressing E
 
 **Health check:** after applying the configuration, `setup` validates provider connectivity and model availability (embedding + description + image description + on-demand image description + reranking when enabled). API keys are resolved the way the runtime resolves them (config → env var → OpenCode provider config → `~/.local/share/opencode/auth.json`), so an on-demand override with no key of its own is checked with the provider's real key. Missing Ollama models can be pulled in place. When a model fails, an interactive run offers to rebuild that section — provider, base URL, API key (required for a 401) and model — and writes the result into the config layer that already owns the section; an `imageDescription.onDemand` failure first offers to remove the override and fall back to the indexing vision model. `--skip-health-check` skips the whole step (offline environments); `--yes` reports failures without prompting.
 
-**Configuration UI:** a successful interactive run starts the Web UI on its **Configuration** view (`http://127.0.0.1:<ui.port>/?token=…#config`) and keeps it running until you press Ctrl+C, so the generated settings can be reviewed right away. The launch is skipped with `--no-ui`, with `--yes`, in non-TTY/scripted runs, after a failed setup, and when `ui.openBrowser` is `false` (the URL is printed instead). If `ui.port` is already taken, setup falls back to a free port.
+**Configuration UI:** setup never opens the Web UI automatically — the run always ends at the CLI (the earlier interactive hand-off kept the process alive until `Ctrl+C` and lingered as an orphaned UI server when the terminal was abandoned). Review and edit the generated settings with `opencode-rag ui` (Configuration view: `#config`) or in the TUI. `--no-ui` is a deprecated no-op kept for compatibility.
 
 **Updating from npm:** After `npm update -g opencode-rag-plugin`, run `opencode-rag setup` to sync the runtime.
 

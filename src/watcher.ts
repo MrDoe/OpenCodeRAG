@@ -16,12 +16,66 @@ import {
   createWatchPassScheduler,
   createWatchIgnore,
   runIndexPass,
+  type WatchPassScheduler,
 } from "./indexer.js";
+import { manifestPathFor } from "./core/manifest.js";
 
 /** A background indexer that can be shut down gracefully. */
 export interface BackgroundIndexer {
   /** Stop the watcher, cancel pending index passes, and clean up status files. */
   close(): Promise<void>;
+}
+
+/**
+ * Session idle probe supplied by the plugin. Absent (CLI `index --watch`)
+ * means NO idle gating — the indexer behaves exactly as before. `idleMs` is
+ * milliseconds since the last session-scoped event; `onActivity` registers a
+ * listener fired on EVERY activity event (watchers must keep it cheap and
+ * idempotent) and returns an unregister function.
+ */
+export interface SessionIdleProbe {
+  idleMs(): number;
+  onActivity(cb: () => void): () => void;
+}
+
+/** A probe plus its writer side — one tracker per plugin workspace. */
+export interface SessionIdleTracker {
+  probe: SessionIdleProbe;
+  /** Record that a session produced an event (bumps the clock, fires listeners). */
+  noteActivity(): void;
+}
+
+/**
+ * Create a session idle tracker. `noteActivity` is called from the plugin's
+ * event handler for every `session.*` event; index passes and the
+ * auto-sanitize schedule derive their idle notion from the resulting
+ * timestamp. Bounded: listeners are unregistered by the watcher's close path,
+ * and one workspace creates exactly one tracker per plugin instance.
+ */
+export function createSessionIdleTracker(): SessionIdleTracker {
+  let lastActivityAt = Date.now();
+  const listeners = new Set<() => void>();
+  return {
+    probe: {
+      idleMs: () => Date.now() - lastActivityAt,
+      onActivity: (cb) => {
+        listeners.add(cb);
+        return () => {
+          listeners.delete(cb);
+        };
+      },
+    },
+    noteActivity(): void {
+      lastActivityAt = Date.now();
+      for (const cb of [...listeners]) {
+        try {
+          cb();
+        } catch {
+          // Listener-isolated: one broken listener never breaks the event path.
+        }
+      }
+    },
+  };
 }
 
 /** Options for creating a background indexer instance. */
@@ -48,6 +102,36 @@ export interface CreateBackgroundIndexerOptions {
   dimension?: number;
   /** Durable-state synchronizer (ClickHouse); flushed at the end of each pass. */
   stateSync?: StateSync;
+  /**
+   * Session idle probe. When present, index passes act ONLY while sessions
+   * are idle (`autoIndex.idleMinutes`): the initial pass is gated (with a
+   * bootstrap override for never-indexed workspaces), reactive passes defer
+   * their backlog to the idle boundary, an activity burst COOPERATIVELY
+   * aborts a running pass (unless `onActivity: "finish"`), and the git
+   * periodic tick is skipped. A pause is status, not failure: it never
+   * bumps `consecutiveFailures`.
+   */
+  sessionProbe?: SessionIdleProbe;
+  /**
+   * Re-read the effective config from disk. The idle/sanitize thresholds are
+   * consulted at EVERY fire through this — the watcher itself is created
+   * once at plugin load, so without a fresh read a TUI toggle would need a
+   * service restart to matter (the documented autoIndex trap).
+   */
+  getFreshConfig?: () => RagConfig;
+  /**
+   * Called on every watchdog tick (cadence: `autoIndex.checkIntervalMs`)
+   * while this process owns the watcher lock, with the current session idle
+   * duration. The plugin uses it to evaluate the auto-sanitize schedule.
+   */
+  onIdleTick?: (idleMs: number) => void;
+  /**
+   * Run the file watching + index passes at all (default true). The plugin
+   * creates the indexer for the auto-sanitize schedule even when
+   * `autoIndex.enabled` is false — then this is false: lock ownership,
+   * watchdog and `onIdleTick` only, no chokidar, no passes.
+   */
+  indexingEnabled?: boolean;
 }
 
 /** The current operational status of the background indexer watcher. */
@@ -68,6 +152,12 @@ export type WatcherStatus = {
   lastChangeAt?: number;
   /** Files/chunks that failed inside the last pass without failing the pass itself. */
   lastPassProblems?: number;
+  /** Set while passes are held off by the session idle gate (a pause, not a failure). */
+  pausedReason?: "session-active";
+  /** Timestamp (ms) the current/most recent idle-gate pause began. */
+  pausedSince?: number;
+  /** True while the gated startup/initial pass waits for the first idle boundary. */
+  initialPassDeferred?: boolean;
 };
 
 /** Persist the current watcher status to disk as JSON. */
@@ -285,8 +375,9 @@ export function discoverWatcherStates(
  * @returns A BackgroundIndexer handle with a close() method for shutdown.
  */
 export function createBackgroundIndexer(options: CreateBackgroundIndexerOptions): BackgroundIndexer {
-  const { cwd, storePath, config, store, embedder, logFilePath, logLevel, keywordIndex, descriptionProvider, dimension, stateSync } = options;
+  const { cwd, storePath, config, store, embedder, logFilePath, logLevel, keywordIndex, descriptionProvider, dimension, stateSync, sessionProbe, getFreshConfig, onIdleTick } = options;
   const autoIndexCfg = config.openCode.autoIndex ?? { enabled: false, debounceMs: 5000, intervalMs: 300000 };
+  const wantIndexing = options.indexingEnabled ?? true;
 
   let active = false;
   let recheckTimer: NodeJS.Timeout | undefined;
@@ -317,12 +408,44 @@ export function createBackgroundIndexer(options: CreateBackgroundIndexerOptions)
     }): number =>
       stats.extractionFailures + stats.descriptionFailedFiles + stats.embeddingFailures;
 
+    // ── Session idle gate ─────────────────────────────────────────────────
+    // Thresholds re-read from disk at EVERY fire: this watcher is created
+    // once at plugin load, so a load-time snapshot would pin the idle knobs
+    // until a service restart — the documented autoIndex trap. Only the
+    // watchdog cadence is fixed at creation (restart-level knob).
+    const freshAutoIndex = () => (getFreshConfig?.() ?? config).openCode?.autoIndex;
+    const idleGateMs = () => (freshAutoIndex()?.idleMinutes ?? 2) * 60_000;
+    const sessionsIdle = (): boolean => !sessionProbe || sessionProbe.idleMs() >= idleGateMs();
+    const abortOnActivity = () => freshAutoIndex()?.onActivity !== "finish";
+    const initialPassMaxDelayMs = () => freshAutoIndex()?.initialPassMaxDelayMs ?? 600_000;
+    const logIdle = (message: string): void =>
+      appendDebugLog(logFilePath, { scope: "autoIndex", message }, logLevel);
+
+    // Per-pass AbortController: a controller is single-use and a pause is
+    // survivable, so each pass gets its own; shutdown (`ac`) links into the
+    // current one. The cooperative-abort machinery the close path already
+    // relied on, reused for activity pauses.
+    let passAc: AbortController | undefined;
+    let pausedByActivity = false;
+    const pauseRunningPass = (): void => {
+      if (!status.running || !passAc || !abortOnActivity()) return;
+      pausedByActivity = true;
+      passAc.abort();
+    };
+    const offActivity = sessionProbe?.onActivity(pauseRunningPass);
+
     // Watched passes are full scans + manifest diffs by design: the scheduler's
     // coalesced paths are change *hints* only. A filtered scan cannot detect
     // deletions, and missed fs events would silently stale the index — the
     // manifest hash diff is what makes every pass authoritative.
     const runPass = async (): Promise<void> => {
-      updateStatus({ running: true, lastRunAt: Date.now() });
+      updateStatus({ running: true, lastRunAt: Date.now(), pausedReason: undefined, pausedSince: undefined });
+      const passAcLocal = new AbortController();
+      passAc = passAcLocal;
+      const linkClose = (): void => {
+        passAcLocal.abort();
+      };
+      ac.signal.addEventListener("abort", linkClose, { once: true });
       try {
         const stats = await runIndexPass({
           cwd,
@@ -334,13 +457,23 @@ export function createBackgroundIndexer(options: CreateBackgroundIndexerOptions)
           descriptionProvider,
           stateSync,
           dimension,
-          abortSignal: ac.signal,
+          abortSignal: passAcLocal.signal,
           logger: {
             info: (message) => appendDebugLog(logFilePath, { scope: "autoIndex", message }, logLevel),
             warn: (message) => appendDebugLog(logFilePath, { scope: "autoIndex", message }, logLevel),
             debug: (message) => appendDebugLog(logFilePath, { scope: "autoIndex", message: `DEBUG: ${message}`, severity: "debug" }, logLevel),
           },
         });
+        if (pausedByActivity && passAcLocal.signal.aborted) {
+          // Cooperative pause — a session became active again. The scheduler
+          // kept the backlog, and a pause is STATUS, not a failure: it must
+          // never bump consecutiveFailures, or a healthy watcher looks broken.
+          pausedByActivity = false;
+          logIdle("Index pass paused (session became active again) — resuming at the next idle boundary");
+          updateStatus({ running: false, lastRunAt: Date.now(), pausedReason: "session-active", pausedSince: Date.now() });
+          scheduler?.notifyChange();
+          return;
+        }
         // A lock-skipped pass did NO work — retry shortly so the workspace
         // does not stay unindexed until the next file event.
         if (stats.skipped) {
@@ -350,7 +483,7 @@ export function createBackgroundIndexer(options: CreateBackgroundIndexerOptions)
           }, logLevel);
           if (!ac.signal.aborted) {
             setTimeout(() => {
-              if (!ac.signal.aborted) scheduler.notifyChange();
+              if (!ac.signal.aborted) scheduler?.notifyChange();
             }, 30_000).unref();
           }
           updateStatus({ running: false, lastRunAt: Date.now() });
@@ -377,6 +510,17 @@ export function createBackgroundIndexer(options: CreateBackgroundIndexerOptions)
           });
         }
       } catch (err) {
+        if (passAcLocal.signal.aborted) {
+          if (pausedByActivity) {
+            pausedByActivity = false;
+            logIdle("Index pass paused at a file boundary (session became active again)");
+            updateStatus({ running: false, lastRunAt: Date.now(), pausedReason: "session-active", pausedSince: Date.now() });
+            scheduler?.notifyChange();
+            return;
+          }
+          // Abort came from shutdown — fall through: stopActive removes the
+          // status file anyway, so a final failure line is harmless.
+        }
         appendDebugLog(logFilePath, {
           scope: "autoIndex",
           message: "Watch reindex pass failed",
@@ -396,82 +540,155 @@ export function createBackgroundIndexer(options: CreateBackgroundIndexerOptions)
           lastError: message.length > 300 ? `${message.slice(0, 299)}…` : message,
           consecutiveFailures: (status.consecutiveFailures ?? 0) + 1,
         });
+      } finally {
+        ac.signal.removeEventListener("abort", linkClose);
+        passAc = undefined;
       }
     };
 
-    // Fire-and-forget initial index pass
-    runPass().catch((err) => {
-      appendDebugLog(logFilePath, {
-        scope: "autoIndex",
-        message: "Initial index pass failed",
-        error: err,
-      }, logLevel);
-    });
+    // ── Indexing machinery (absent in sanitize-only mode) ───────────────────
+    let scheduler: WatchPassScheduler | undefined;
+    let watcher: ReturnType<typeof chokidar.watch> | undefined;
+    let periodicTimer: NodeJS.Timeout | undefined;
+    let initialPassPending = wantIndexing;
+    const initialPassWaitedSince = Date.now();
 
-    const scheduler = createWatchPassScheduler(
-      runPass,
-      (error) => {
-        const message = (error as Error).message || String(error);
+    const neverIndexed = (): boolean => {
+      try {
+        return !existsSync(manifestPathFor(storePath));
+      } catch {
+        return false;
+      }
+    };
+
+    /**
+     * The gated startup pass. Overrides to run regardless of activity when
+     * the workspace was NEVER indexed (an un-searchable index is worse than
+     * brief embedding-server contention) or once the deferral exceeded
+     * `initialPassMaxDelayMs` — a fresh store must not stay empty just
+     * because the user works without pauses.
+     */
+    const maybeRunInitialPass = (): void => {
+      if (!initialPassPending) return;
+      if (neverIndexed() || sessionsIdle() || Date.now() - initialPassWaitedSince > initialPassMaxDelayMs()) {
+        initialPassPending = false;
+        updateStatus({ initialPassDeferred: false });
+        runPass().catch((err) => {
+          appendDebugLog(logFilePath, {
+            scope: "autoIndex",
+            message: "Initial index pass failed",
+            error: err,
+          }, logLevel);
+        });
+      } else if (!status.initialPassDeferred) {
+        updateStatus({ initialPassDeferred: true });
+      }
+    };
+
+    if (wantIndexing) {
+      scheduler = createWatchPassScheduler(
+        runPass,
+        (error) => {
+          const message = (error as Error).message || String(error);
+          appendDebugLog(logFilePath, {
+            scope: "autoIndex",
+            message: `Watch reindex failed: ${message}`,
+            error,
+          }, logLevel);
+        },
+        autoIndexCfg.debounceMs,
+        // Idle gate: deferrals keep their backlog untouched, so a burst of
+        // edits during a working session coalesces into ONE pass at the idle
+        // boundary. No probe → sessionsIdle() is always true → never defers.
+        () => !sessionsIdle(),
+      );
+
+      watcher = chokidar.watch(cwd, {
+        ignored: createWatchIgnore(cwd, config, storePath),
+        ignoreInitial: true,
+        persistent: true,
+      });
+
+      const handleChange = (filePath?: string) => {
+        updateStatus({ lastChangeAt: Date.now() });
+        scheduler?.notifyChange(filePath ? [filePath] : undefined);
+      };
+      watcher.on("add", handleChange);
+      watcher.on("change", handleChange);
+      watcher.on("unlink", handleChange);
+      watcher.on("unlinkDir", handleChange);
+      watcher.on("addDir", handleChange);
+      watcher.on("error", (error) => {
         appendDebugLog(logFilePath, {
           scope: "autoIndex",
-          message: `Watch reindex failed: ${message}`,
+          message: `Watcher error: ${(error as Error).message}`,
           error,
         }, logLevel);
-      },
-      autoIndexCfg.debounceMs
-    );
+      });
 
-    const watcher = chokidar.watch(cwd, {
-      ignored: createWatchIgnore(cwd, config, storePath),
-      ignoreInitial: true,
-      persistent: true,
-    });
+      // Periodic timer: only needed for git backend (chokidar gets real FS events).
+      // Note: with git mode BOTH backends run — the scheduler coalesces redundant
+      // passes into one, so this only adds a safety net for missed events.
+      // While sessions are ACTIVE the tick is skipped (a skip is not a failure).
+      const watcherBackend = autoIndexCfg.watcher ?? "chokidar";
+      periodicTimer = watcherBackend === "git"
+        ? setInterval(() => {
+            if (!sessionsIdle()) return;
+            scheduler?.notifyChange();
+          }, autoIndexCfg.intervalMs)
+        : undefined;
+      // Never keep the process alive just for the periodic scan
+      periodicTimer?.unref();
 
-    const handleChange = (filePath?: string) => {
-      updateStatus({ lastChangeAt: Date.now() });
-      scheduler.notifyChange(filePath ? [filePath] : undefined);
-    };
-    watcher.on("add", handleChange);
-    watcher.on("change", handleChange);
-    watcher.on("unlink", handleChange);
-    watcher.on("unlinkDir", handleChange);
-    watcher.on("addDir", handleChange);
-    watcher.on("error", (error) => {
-      appendDebugLog(logFilePath, {
-        scope: "autoIndex",
-        message: `Watcher error: ${(error as Error).message}`,
-        error,
-      }, logLevel);
-    });
+      maybeRunInitialPass();
+    }
 
-    // Periodic timer: only needed for git backend (chokidar gets real FS events).
-    // Note: with git mode BOTH backends run — the scheduler coalesces redundant
-    // passes into one, so this only adds a safety net for missed events.
-    const watcherBackend = autoIndexCfg.watcher ?? "chokidar";
-    const periodicTimer = watcherBackend === "git"
-      ? setInterval(() => {
-          scheduler.notifyChange();
-        }, autoIndexCfg.intervalMs)
-      : undefined;
-    // Never keep the process alive just for the periodic scan
-    periodicTimer?.unref();
+    // ── Shared idle watchdog (one timer, all idle-gated consumers) ──────────
+    // Re-arms deferred passes, evaluates the gated initial pass, reflects the
+    // pause in the status file, and feeds the auto-sanitize schedule via
+    // `onIdleTick`. Nothing else re-arms a deferred scheduler — this tick is
+    // the single wake path.
+    const checkMs = Math.max(5_000, freshAutoIndex()?.checkIntervalMs ?? 30_000);
+    const watchdog = setInterval(() => {
+      try {
+        const idleMs = sessionProbe ? sessionProbe.idleMs() : Number.POSITIVE_INFINITY;
+        if (wantIndexing && scheduler) {
+          maybeRunInitialPass();
+          if (idleMs >= idleGateMs() && scheduler.hasPending()) scheduler.notifyChange();
+          const heldOff = idleMs < idleGateMs() && (scheduler.hasPending() || initialPassPending);
+          if (heldOff && status.pausedReason !== "session-active") {
+            updateStatus({ pausedReason: "session-active", pausedSince: status.pausedSince ?? Date.now() });
+          } else if (!heldOff && status.pausedReason) {
+            updateStatus({ pausedReason: undefined, pausedSince: undefined });
+          }
+        }
+        onIdleTick?.(idleMs);
+      } catch {
+        // The watchdog must never die, and must never take the process with it.
+      }
+    }, checkMs);
+    watchdog.unref();
 
     stopActive = async (): Promise<void> => {
       if (!active) return;
       active = false;
+      clearInterval(watchdog);
+      offActivity?.();
       if (periodicTimer) clearInterval(periodicTimer);
       ac.abort();
-      scheduler.close();
+      scheduler?.close();
       // chokidar close() can hang on some Windows setups — guard it like
       // the CLI does.
       await Promise.race([
-        scheduler.waitForIdle(),
+        scheduler ? scheduler.waitForIdle() : Promise.resolve(),
         new Promise<void>((resolve) => setTimeout(resolve, 5000).unref()),
       ]);
-      await Promise.race([
-        watcher.close(),
-        new Promise<void>((resolve) => setTimeout(resolve, 5000).unref()),
-      ]);
+      if (watcher) {
+        await Promise.race([
+          watcher.close(),
+          new Promise<void>((resolve) => setTimeout(resolve, 5000).unref()),
+        ]);
+      }
       const statusPath = path.join(storePath, "watcher-status.json");
       if (existsSync(statusPath)) {
         try { unlinkSync(statusPath); } catch { /* ignore */ }

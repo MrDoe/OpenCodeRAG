@@ -38,21 +38,28 @@ function createIfMissing(filePath: string, content: string, created: string[], r
 /**
  * Create the missing workspace files for `directory`.
  *
- * Only runs when no workspace config exists yet *or* the effective config
- * still has `setup.autoScaffold` enabled. The function never overwrites an
+ * Only runs when the effective `setup.autoScaffold` (merged
+ * defaults < global < workspace, so a global opt-out reaches fresh
+ * workspaces — issue #45) permits it. The function never overwrites an
  * existing file and never throws (plugin load must not break).
  */
 export function autoScaffoldWorkspace(directory: string): AutoScaffoldResult {
   const created: string[] = [];
   try {
     const existingConfig = findConfigFile(directory);
-    if (existingConfig) {
-      try {
-        const cfg = loadWorkspaceConfig(directory, false);
-        if (cfg.setup?.autoScaffold === false) return { created };
-      } catch {
-        // Malformed config: still fill in the missing files.
-      }
+    // Issue #45: the opt-out must consult the EFFECTIVE config (defaults <
+    // global < workspace), not only an existing workspace file. A FRESH
+    // workspace never reached this check, so a machine-wide
+    // `setup.autoScaffold: false` was ignored - and the scaffolded file then
+    // shadowed global feature toggles. loadWorkspaceConfig already merges the
+    // layers; with neither file present it resolves to DEFAULT_CONFIG (gate
+    // open) and the create-only behaviour stands. Malformed layer: historical
+    // fallback, still fill in the missing files.
+    try {
+      const cfg = loadWorkspaceConfig(directory, false);
+      if (cfg.setup?.autoScaffold === false) return { created };
+    } catch {
+      // Malformed config: still fill in the missing files.
     }
 
     const opencodeDir = path.join(directory, ".opencode");

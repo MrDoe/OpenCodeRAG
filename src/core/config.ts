@@ -97,6 +97,30 @@ export interface AutoIndexConfig {
   intervalMs: number;
   /** Change-detection backend: "chokidar" (FS events, default) or "git" (poll-based). */
   watcher?: WatcherBackend;
+  /**
+   * Minutes a session must be quiet before the watcher acts (default 2).
+   * 0 disables idle gating: passes run as soon as changes arrive (the
+   * pre-2.15 behaviour). Reactive passes deferred while active coalesce into
+   * ONE pass at the idle boundary; the git-backend periodic timer is skipped
+   * while active. Only applies to the plugin-owned watcher — `index --watch`
+   * has no session probe and stays ungated.
+   */
+  idleMinutes?: number;
+  /**
+   * What happens when a session becomes active again mid-pass (default
+   * "abort"): "abort" stops the pass at the next file boundary (the backlog
+   * survives and re-runs when idle), "finish" lets the current pass complete
+   * and only gates new passes.
+   */
+  onActivity?: "abort" | "finish";
+  /**
+   * Cap on deferring the startup/initial pass (default 600000 = 10 min). A
+   * never-indexed workspace runs the initial pass regardless of activity —
+   * an unsearchable index is worse than brief embedding-server contention.
+   */
+  initialPassMaxDelayMs?: number;
+  /** Watchdog cadence in ms inside the owner process (default 30000). */
+  checkIntervalMs?: number;
 }
 
 /** Handling of long-running shell commands in OpenCode sessions. */
@@ -516,6 +540,56 @@ export interface MemoryConfig {
     /** Number of days after which confidence halves. */
     halfLifeDays: number;
   };
+  /** Sanitization of outdated quirks (`/quirk sanitize`, CLI, idle auto pass). */
+  sanitize: QuirkSanitizeConfig;
+}
+
+/** Scheduling of the opt-in background (auto) sanitize pass. */
+export interface QuirkSanitizeAutoConfig {
+  /**
+   * Run sanitize passes in the background while all sessions are idle
+   * (default false). Unlike the explicit command, this mutates durable
+   * memory with nobody typing, so it is strictly opt-in.
+   */
+  enabled: boolean;
+  /** Minutes the session must be quiet before an auto pass (default 15). */
+  idleMinutes: number;
+  /** Minimum hours between two auto passes (default 24). */
+  minIntervalHours: number;
+  /**
+   * Hard cap on tombstones written per auto pass (default 25). Overflow
+   * stays pending and the next pass continues — a misconfigured threshold
+   * can never wipe the store in one go.
+   */
+  maxDeletionsPerRun: number;
+}
+
+/** Configuration for sanitizing outdated quirks (`memory.sanitize`). */
+export interface QuirkSanitizeConfig {
+  /**
+   * Gate for `/quirk sanitize apply` and `opencode-rag quirk sanitize --apply`
+   * (default true; false = preview only). The dry-run preview always works
+   * while `memory.enabled` is on.
+   */
+  enabled: boolean;
+  /**
+   * What an applied deterministic finding does: "delete" tombstones the quirk
+   * (embedder-free), "reduce" halves its confidence (needs a live embedder),
+   * "report" mutates nothing. Default "delete".
+   */
+  action: "delete" | "reduce" | "report";
+  /**
+   * Quirks with confidence at or below this value count as outdated
+   * (default = `memory.minConfidence`, which is already the recall floor —
+   * such quirks never surface anyway, so removing them is safe).
+   */
+  deleteBelowConfidence: number;
+  /** Lexical similarity above which two quirks are near-duplicates (default 0.85). */
+  duplicateSimilarity: number;
+  /** Quirks carrying any of these tags are never removed or reduced. */
+  protectTags: string[];
+  /** Background auto-sanitize scheduling (opt-in). */
+  auto: QuirkSanitizeAutoConfig;
 }
 
 /** Configuration for the terminal UI (TUI) keybindings. */
@@ -761,6 +835,27 @@ export interface RagConfig {
     provider?: "lancedb" | "memory" | "clickhouse";
     /** ClickHouse connection settings (required when provider is "clickhouse"). */
     clickhouse?: ClickHouseConfig;
+    /**
+     * LanceDB-specific bounds (`provider: "lancedb"`).
+     *
+     * The native core keeps two in-memory caches whose caps default to 6 GiB
+     * (index data) and 1 GiB (file metadata) — far beyond what a code-index
+     * store needs, and they grow inside the host process (the OpenCode server).
+     * These settings pass an explicit cache-bounded `Session` to
+     * `lancedb.connect` so the caps are predictable.
+     */
+    lancedb?: {
+      /** Cap for the native index cache in bytes. @default 268435456 (256 MiB) */
+      indexCacheSizeBytes?: number;
+      /** Cap for the native metadata cache in bytes. @default 134217728 (128 MiB) */
+      metadataCacheSizeBytes?: number;
+      /**
+       * Build and maintain the IVF vector index. `false` keeps every query on
+       * the brute-force scan path — slower on large stores, but with flat
+       * native memory (no KMeans training pass). @default true
+       */
+      buildIndex?: boolean;
+    };
   };
   /** Retrieval settings for query-time search. */
   retrieval: {
@@ -1042,6 +1137,11 @@ export const DEFAULT_CONFIG: RagConfig = {
       annFetchMultiplier: 4,
       annWithRescoring: true,
     },
+    lancedb: {
+      indexCacheSizeBytes: 256 * 1024 * 1024,
+      metadataCacheSizeBytes: 128 * 1024 * 1024,
+      buildIndex: true,
+    },
   },
   retrieval: {
     topK: 20,
@@ -1095,6 +1195,10 @@ export const DEFAULT_CONFIG: RagConfig = {
       debounceMs: 2000,
       intervalMs: 300000,
       watcher: "chokidar",
+      idleMinutes: 2,
+      onActivity: "abort",
+      initialPassMaxDelayMs: 600000,
+      checkIntervalMs: 30000,
     },
   },
   imageDescription: {
@@ -1273,6 +1377,19 @@ export const DEFAULT_CONFIG: RagConfig = {
     decay: {
       enabled: false,
       halfLifeDays: 30,
+    },
+    sanitize: {
+      enabled: true,
+      action: "delete",
+      deleteBelowConfidence: 0.5,
+      duplicateSimilarity: 0.85,
+      protectTags: [],
+      auto: {
+        enabled: false,
+        idleMinutes: 15,
+        minIntervalHours: 24,
+        maxDeletionsPerRun: 25,
+      },
     },
   },
   ui: {
@@ -1493,6 +1610,44 @@ export function validateConfig(config: RagConfig): ConfigValidationResult {
   }
   if (config.memory?.decay && config.memory.decay.halfLifeDays <= 0) {
     warnings.push("memory.decay.halfLifeDays must be > 0");
+  }
+  if (config.memory?.sanitize) {
+    const san = config.memory.sanitize;
+    if (san.action && !["delete", "reduce", "report"].includes(san.action)) {
+      warnings.push(`memory.sanitize.action "${san.action}" - expected "delete", "reduce" or "report"`);
+    }
+    if (san.deleteBelowConfidence != null && (san.deleteBelowConfidence < 0 || san.deleteBelowConfidence > 1)) {
+      warnings.push("memory.sanitize.deleteBelowConfidence must be between 0 and 1");
+    }
+    if (san.duplicateSimilarity != null && (san.duplicateSimilarity <= 0 || san.duplicateSimilarity > 1)) {
+      warnings.push("memory.sanitize.duplicateSimilarity must be between 0 (exclusive) and 1");
+    }
+    if (san.auto) {
+      if (san.auto.idleMinutes != null && san.auto.idleMinutes <= 0) {
+        warnings.push("memory.sanitize.auto.idleMinutes must be > 0");
+      }
+      if (san.auto.minIntervalHours != null && san.auto.minIntervalHours <= 0) {
+        warnings.push("memory.sanitize.auto.minIntervalHours must be > 0");
+      }
+      if (san.auto.maxDeletionsPerRun != null && san.auto.maxDeletionsPerRun < 1) {
+        warnings.push("memory.sanitize.auto.maxDeletionsPerRun must be >= 1");
+      }
+    }
+  }
+  if (config.openCode?.autoIndex) {
+    const ai = config.openCode.autoIndex;
+    if (ai.idleMinutes != null && ai.idleMinutes < 0) {
+      warnings.push("openCode.autoIndex.idleMinutes must be >= 0 (0 disables idle gating)");
+    }
+    if (ai.onActivity && !["abort", "finish"].includes(ai.onActivity)) {
+      warnings.push(`openCode.autoIndex.onActivity "${ai.onActivity}" - expected "abort" or "finish"`);
+    }
+    if (ai.initialPassMaxDelayMs != null && ai.initialPassMaxDelayMs <= 0) {
+      warnings.push("openCode.autoIndex.initialPassMaxDelayMs must be > 0");
+    }
+    if (ai.checkIntervalMs != null && ai.checkIntervalMs < 1000) {
+      warnings.push("openCode.autoIndex.checkIntervalMs must be >= 1000");
+    }
   }
   if (config.openCode.maxReadOutputChars != null && config.openCode.maxReadOutputChars <= 0) {
     warnings.push("openCode.maxReadOutputChars must be > 0");
@@ -2051,6 +2206,23 @@ function buildConfig(parsed: Partial<RagConfig>, validate: boolean): RagConfig {
           (safeObj<MemoryConfig>((parsed as { memory?: unknown }).memory) ?? {})?.decay
         ) ?? {}),
       },
+      // sanitize is nested too (with a nested auto) — same reason as decay:
+      // a config carrying only `memory.sanitize.auto.enabled` must keep the
+      // other sanitize defaults.
+      sanitize: (() => {
+        const defSan = (DEFAULT_CONFIG.memory as { sanitize: MemoryConfig["sanitize"] }).sanitize;
+        const userSan = safeObj<MemoryConfig["sanitize"]>(
+          (safeObj<MemoryConfig>((parsed as { memory?: unknown }).memory) ?? {})?.sanitize
+        ) ?? {};
+        return {
+          ...defSan,
+          ...userSan,
+          auto: {
+            ...defSan.auto,
+            ...(safeObj<MemoryConfig["sanitize"]["auto"]>(userSan?.auto) ?? {}),
+          },
+        };
+      })(),
     } as MemoryConfig,
     ui: {
       ...DEFAULT_CONFIG.ui,

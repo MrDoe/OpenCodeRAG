@@ -55,8 +55,8 @@ export const TOOL_ERROR_CREATE_DEFAULTS = {
   cooldownMs: 600_000,
   /** Error text is truncated to this length before it becomes quirk content. */
   maxErrorChars: 400,
-  /** Hard cap on the generated quirk content. */
-  maxContentChars: 300,
+  /** Hard cap on the generated quirk content (error + cause + fix hint). */
+  maxContentChars: 600,
   /** Confidence assigned to an auto-created quirk. */
   confidence: 0.6,
   /** Errors shorter than this carry no information — nothing is recorded. */
@@ -65,37 +65,43 @@ export const TOOL_ERROR_CREATE_DEFAULTS = {
   maxProactiveItems: 5,
 } as const;
 
-/** Known error classes with a deterministic, actionable cause. */
-const ERROR_CAUSES: { cls: string; pattern: RegExp; cause: string }[] = [
+/** Known error classes with a deterministic, actionable cause and fix. */
+const ERROR_CAUSES: { cls: string; pattern: RegExp; cause: string; solution: string }[] = [
   {
     cls: "unknown-tool",
     pattern: /unknown tool|no such tool|tool .*not found|not a registered tool/i,
     cause: "the tool name may be wrong, or the tool is not available in this session",
+    solution: "check the tool name against the session's tool catalog and re-send the call with the correct name",
   },
   {
     cls: "schema",
     pattern: /expected .*(received|but got)|invalid argument|invalid type|schema|must be (a|an|string|number|boolean|object|array)/i,
     cause: "the arguments do not match the tool's schema",
+    solution: "re-read the tool's parameter schema; send arrays/objects as real JSON structures (never stringified) and use the exact required field names — a rejected call has no side effects, so re-send the complete call",
   },
   {
     cls: "permissions",
     pattern: /eacces|permission denied/i,
     cause: "the path may need different permissions",
+    solution: "adjust the file permissions or choose a path the current user can access",
   },
   {
     cls: "path",
     pattern: /enoent|no such file or directory|cannot find module/i,
     cause: "the path or module name may be wrong",
+    solution: "verify the file exists first (glob or list the directory) and use the exact path",
   },
   {
     cls: "rate-limit",
     pattern: /\b429\b|rate limit|too many requests/i,
     cause: "the request was rate limited — retry later",
+    solution: "wait out the rate-limit window, then retry",
   },
   {
     cls: "timeout",
     pattern: /timed? ?out|timeout|etimedout/i,
     cause: "the operation timed out",
+    solution: "retry with a smaller payload or a longer timeout",
   },
   // The classes below cover failures detected in a tool's OUTPUT rather than
   // reported by the host (see src/quirks/error-signals.ts). They are appended
@@ -106,21 +112,25 @@ const ERROR_CAUSES: { cls: string; pattern: RegExp; cause: string }[] = [
     cls: "runtime",
     pattern: /traceback \(most recent call last\)|^(?:type|reference|syntax|range|uri)error:/im,
     cause: "the program raised an unhandled exception",
+    solution: "read the traceback and fix the raised exception before re-running",
   },
   {
     cls: "tooling",
     pattern: /npm err!|eresolve|peer dep/i,
     cause: "the package manager rejected the operation",
+    solution: "read the package manager output and resolve the dependency or version conflict",
   },
   {
     cls: "crash",
     pattern: /segmentation fault|core dumped|panic:/i,
     cause: "the process crashed",
+    solution: "reproduce with a smaller input and inspect the native or library stack",
   },
   {
     cls: "exit-code",
     pattern: /exited with code|command failed/i,
     cause: "the command exited with a non-zero status",
+    solution: "read the command output and fix the underlying error before re-running",
   },
 ];
 
@@ -146,6 +156,8 @@ export interface ToolErrorCause {
   cls: string;
   /** Human-readable guidance appended to the quirk content. */
   cause: string;
+  /** Deterministic, actionable fix appended after the cause as "Fix: ...". */
+  solution: string;
 }
 
 /**
@@ -155,8 +167,8 @@ export interface ToolErrorCause {
  * story.
  */
 export function classifyToolErrorCause(error: string): ToolErrorCause | undefined {
-  for (const { cls, pattern, cause } of ERROR_CAUSES) {
-    if (pattern.test(error)) return { cls, cause };
+  for (const { cls, pattern, cause, solution } of ERROR_CAUSES) {
+    if (pattern.test(error)) return { cls, cause, solution };
   }
   return undefined;
 }
@@ -181,13 +193,20 @@ export function classifyToolError(error: string): string | undefined {
  * again and again for the same error.
  */
 export function buildToolErrorQuirkContent(info: ToolErrorInfo): string {
+  const causeInfo = classifyToolErrorCause(info.error);
+  // Reserve room for the cause + fix hint so the actionable part is never
+  // truncated away; the error text keeps whatever budget is left (floor 120).
+  const reserved = causeInfo ? causeInfo.cause.length + causeInfo.solution.length + 16 : 0;
+  const errorBudget = Math.max(
+    120,
+    Math.min(TOOL_ERROR_CREATE_DEFAULTS.maxErrorChars, TOOL_ERROR_CREATE_DEFAULTS.maxContentChars - reserved),
+  );
   const error = info.error
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, TOOL_ERROR_CREATE_DEFAULTS.maxErrorChars);
-  const cause = classifyToolError(info.error);
+    .slice(0, errorBudget);
   const base = `Tool \`${info.tool}\` failed: ${error}`;
-  const content = cause ? `${base} — ${cause}` : base;
+  const content = causeInfo ? `${base} — ${causeInfo.cause}. Fix: ${causeInfo.solution}` : base;
   return content.slice(0, TOOL_ERROR_CREATE_DEFAULTS.maxContentChars);
 }
 

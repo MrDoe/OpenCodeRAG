@@ -51,6 +51,14 @@ export interface RuntimeOverrides {
     autoInjectMinScore?: number;
     autoInjectLatencyBudgetMs?: number;
     autoInjectTopK?: number;
+    /**
+     * Partial sanitize block. Written by the TUI's sanitize settings; merged
+     * deep (including the nested `auto`) so a single toggled flag cannot
+     * shadow the remaining file/default values.
+     */
+    sanitize?: Partial<Omit<import("./config.js").QuirkSanitizeConfig, "auto">> & {
+      auto?: Partial<import("./config.js").QuirkSanitizeAutoConfig>;
+    };
   };
   tui?: {
     fileListKeybinding?: string;
@@ -234,6 +242,16 @@ export function applyRuntimeOverrides(
     if (overrides.memory.autoInjectMinScore !== undefined) m.autoInjectMinScore = overrides.memory.autoInjectMinScore;
     if (overrides.memory.autoInjectLatencyBudgetMs !== undefined) m.autoInjectLatencyBudgetMs = overrides.memory.autoInjectLatencyBudgetMs;
     if (overrides.memory.autoInjectTopK !== undefined) m.autoInjectTopK = overrides.memory.autoInjectTopK;
+    if (overrides.memory.sanitize !== undefined) {
+      const defSan = (DEFAULT_CONFIG.memory as { sanitize: import("./config.js").QuirkSanitizeConfig }).sanitize;
+      const base = { ...defSan, ...(m.sanitize ?? {}) };
+      const o = overrides.memory.sanitize;
+      m.sanitize = {
+        ...base,
+        ...o,
+        auto: { ...defSan.auto, ...base.auto, ...(o.auto ?? {}) },
+      };
+    }
   }
 
   if (overrides.chunking) {
