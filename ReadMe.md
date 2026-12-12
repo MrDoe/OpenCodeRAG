@@ -463,6 +463,16 @@ Registered by the OpenCode plugin, not served over MCP.
 | `update_quirk` | Corrects a stored quirk that is outdated or wrong |
 | `delete_quirk` | Removes a quirk that is fixed, obsolete, or no longer applies |
 
+### Claude via MCP (Code & Desktop)
+
+Any MCP client can spawn `opencode-rag mcp` over stdio. For Claude Code, this repo ships a project-scoped `.mcp.json` (approve it in `/mcp` on first use):
+
+```bash
+claude mcp add --transport stdio --scope project opencode-rag -- opencode-rag mcp
+```
+
+The server also publishes its skill over MCP (`skills/list`, served as a `skill://opencode-rag/SKILL.md` resource — in Claude Code: `/opencode-rag:opencode-rag`), makes `describe_image` a pollable task for long vision calls, and asks via elicitation before sending out-of-workspace files to the vision provider. Claude Desktop uses the same stdio entry in `claude_desktop_config.json`. Full setup, protocol notes (2025-11-25 negotiated today; `server/discover` already answered for 2026 clients), and troubleshooting: [doc/claude.md](doc/claude.md).
+
 ### Slash commands and hotkeys (OpenCode)
 
 Default hotkeys and slash commands:

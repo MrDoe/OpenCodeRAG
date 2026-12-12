@@ -29,7 +29,9 @@ export function registerMcpCommand(program: Command): void {
         const { runMcpServer } = await import("../../mcp/cli.js");
         await runMcpServer({
           configPath: options.config,
-          cwd: process.cwd(),
+          // Claude Code sets CLAUDE_PROJECT_DIR for stdio servers it
+          // spawns; the inherited cwd is not guaranteed to be the project.
+          cwd: process.env.CLAUDE_PROJECT_DIR ?? process.cwd(),
         });
       } catch (err) {
         const message = (err as Error).message || String(err);

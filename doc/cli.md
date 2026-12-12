@@ -309,7 +309,7 @@ opencode-rag mcp [options]
 |---|---|---|
 | `-c, --config <path>` | auto-detected | Path to config file |
 
-Exposes `search_semantic`, `get_file_skeleton`, `find_usages`, and `describe_image` tools (plus `make_decision` when `decision.enabled` is `true`). Clients configure the server manually. The plugin does not autostart a child MCP server: the agent tools run in-process, and external MCP clients must run `opencode-rag mcp` themselves. See the [MCP Server](../ReadMe.md#mcp-server) section in the README.
+Exposes `search_semantic`, `get_file_skeleton`, `find_usages`, and `describe_image` tools (plus `make_decision` when `decision.enabled` is `true`), the generated skills as MCP resources (`skill://opencode-rag/SKILL.md`, plus `skill://make-decision/SKILL.md` when the decision tool is enabled) with `skills/list`/`skills/get` manifest endpoints, and a task-capable `describe_image` (clients may poll a task handle instead of blocking; everyone else keeps the synchronous result). Clients configure the server manually. The plugin does not autostart a child MCP server: the agent tools run in-process, and external MCP clients must run `opencode-rag mcp` themselves. For Claude Code/Desktop setup (`.mcp.json`, `claude_desktop_config.json`, Skills over MCP), see [Claude integration](claude.md). See the [MCP Server](../ReadMe.md#mcp-server) section in the README.
 
 ### `quirk`
 

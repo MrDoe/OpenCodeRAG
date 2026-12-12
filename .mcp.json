@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "opencode-rag": {
+      "command": "opencode-rag",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}
