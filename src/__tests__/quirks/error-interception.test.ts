@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG, type MemoryConfig, type RagConfig } from "../../core/co
 import type { EmbeddingProvider } from "../../core/interfaces.js";
 import { InMemoryVectorStore } from "../../vectorstore/memory.js";
 import { KeywordIndex } from "../../retriever/keyword-index.js";
+import { addQuirk } from "../../quirks/quirk-store.js";
 
 /**
  * The output OpenCode's shell tool produces for a failing command, captured
@@ -42,26 +43,33 @@ function makeHarness(memory: Partial<MemoryConfig> = {}) {
     embed: async (texts) => texts.map(() => [0.1, 0.2, 0.3, 0.4]),
   };
   const logFile = path.join(tmpdir(), `opencode-rag-intercept-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
+  const cfg = makeConfig({
+    memory: {
+      ...DEFAULT_CONFIG.memory,
+      enabled: true,
+      injectOnToolError: true,
+      autoCreateOnToolError: true,
+      toolErrorCreateMaxPerSession: 2,
+      toolErrorCreateCooldownMs: 0,
+      ...memory,
+    },
+  });
+  const storePath = `memory://intercept-${Math.random().toString(36).slice(2)}`;
   const hooks = createRagHooks({
-    cfg: makeConfig({
-      memory: {
-        ...DEFAULT_CONFIG.memory,
-        enabled: true,
-        injectOnToolError: true,
-        autoCreateOnToolError: true,
-        toolErrorCreateMaxPerSession: 2,
-        toolErrorCreateCooldownMs: 0,
-        ...memory,
-      },
-    }),
-    storePath: `memory://intercept-${Math.random().toString(36).slice(2)}`,
+    cfg,
+    storePath,
     logFilePath: logFile,
     store,
     embedder,
     keywordIndex,
     worktree: testWorktree,
   });
-  return { hooks, store, logFile };
+  return {
+    hooks,
+    store,
+    logFile,
+    qDeps: { embedder, store, keywordIndex, cfg, storePath },
+  };
 }
 
 describe("error interception on the completed branch", () => {
@@ -85,16 +93,23 @@ describe("error interception on the completed branch", () => {
     assert.ok(quirk.tags?.includes("cause:exit-code"), "expected the cause tag");
   });
 
-  it("does NOT inject into the failing turn — the quirk is for later", async () => {
+  it("does NOT inject into the failing turn — the freshly recorded quirk is for later", async () => {
     const { hooks } = makeHarness();
     const after = hooks["tool.execute.after"];
     const transform = hooks["experimental.chat.system.transform"];
     assert.ok(after);
     assert.ok(transform);
 
+    const delivered = { title: "shell", output: SHELL_FAILURE_OUTPUT, metadata: {} };
     await after(
       { tool: "shell", sessionID: "session-first", callID: "call-1", status: "completed" } as never,
-      { title: "shell", output: SHELL_FAILURE_OUTPUT, metadata: {} } as never,
+      delivered as never,
+    );
+
+    assert.equal(
+      delivered.output,
+      SHELL_FAILURE_OUTPUT,
+      "a freshly recorded quirk must not be appended to the call that produced it",
     );
 
     const output = { system: [] as string[] };
@@ -106,35 +121,53 @@ describe("error interception on the completed branch", () => {
     assert.equal(
       output.system.find((s) => /Tool error/.test(s)),
       undefined,
-      "a freshly recorded quirk must not be injected into the turn that produced the failure",
+      "nothing lands in the system prompt either",
     );
   });
 
-  it("injects the stored quirk into the next model request on a repeat", async () => {
+  it("recalls the stored quirk onto the repeat failure's own result — never the system prompt", async () => {
+    // Issue #47: the recalled block used to be flushed into the system prompt
+    // on the next request, rewriting the provider's cached prefix. It now
+    // rides on the failing call's own result — the newest content the next
+    // model request reads, so the cache survives.
     const { hooks } = makeHarness({ toolErrorCooldownMs: 0 });
     const after = hooks["tool.execute.after"];
     const transform = hooks["experimental.chat.system.transform"];
     assert.ok(after);
     assert.ok(transform);
 
-    const call = (id: string) =>
-      after(
-        { tool: "shell", sessionID: "session-inject", callID: id, status: "completed" } as never,
-        { title: "shell", output: SHELL_FAILURE_OUTPUT, metadata: {} } as never,
-      );
+    const first = { title: "shell", output: SHELL_FAILURE_OUTPUT, metadata: {} };
+    await after(
+      { tool: "shell", sessionID: "session-inject", callID: "call-1", status: "completed" } as never,
+      first as never,
+    );
+    const second = { title: "shell", output: SHELL_FAILURE_OUTPUT, metadata: {} };
+    await after(
+      { tool: "shell", sessionID: "session-inject", callID: "call-2", status: "completed" } as never,
+      second as never,
+    );
 
-    await call("call-1");
-    await call("call-2");
+    assert.ok(
+      second.output.length > SHELL_FAILURE_OUTPUT.length,
+      "the repeat failure's delivered result must carry the recalled quirk",
+    );
+    assert.match(second.output, /Tool error/);
+    assert.match(second.output, /Exited with code 1/);
+    assert.ok(
+      second.output.startsWith(SHELL_FAILURE_OUTPUT),
+      "the tool's own output must be preserved and the block appended after it",
+    );
 
     const output = { system: [] as string[] };
     await transform(
       { sessionID: "session-inject", model: { providerID: "test", modelID: "test" }, tools: {} } as never,
       output as never,
     );
-
-    const block = output.system.find((s) => /Tool error/.test(s));
-    assert.ok(block, "expected the tool-error quirk block in the system prompt");
-    assert.match(block!, /Exited with code 1/);
+    assert.equal(
+      output.system.find((s) => /Tool error/.test(s)),
+      undefined,
+      "the system prompt must stay free of per-turn blocks (prompt-cache stability)",
+    );
   });
 
   it("recalls and injects the stored quirk on a repeat, without creating a second one", async () => {
@@ -314,5 +347,120 @@ describe("error interception on the completed branch", () => {
     const log = readFileSync(logFile, "utf-8");
     assert.match(log, /status=completed but its output reports a failure/);
     assert.match(log, /source=output/);
+  });
+});
+
+describe("session-level failure queue (issue #47)", () => {
+  const SESSION_ERROR = "provider overloaded: upstream 503 from the model gateway";
+
+  function queuedHarness() {
+    return makeHarness({
+      toolErrorCooldownMs: 0,
+      autoCreateOnInterceptedError: false,
+    });
+  }
+
+  async function seedRecalledQuirk(qDeps: Awaited<ReturnType<typeof queuedHarness>>["qDeps"]) {
+    // The harness embedder returns a constant vector, so any stored quirk
+    // recalls at similarity 1.0 — the session failure below will find this.
+    await addQuirk(qDeps, {
+      content: `Tool \`session\` failed: ${SESSION_ERROR}. Retry the request after the provider recovers.`,
+      quirkType: "gotcha",
+      tags: ["tool-error", "tool:session"],
+      confidence: 0.8,
+    });
+  }
+
+  function fireSessionFailure(hooks: ReturnType<typeof queuedHarness>["hooks"], sessionID: string) {
+    const event = hooks.event;
+    assert.ok(event);
+    return event({
+      event: { type: "session.execution.failed", data: { sessionID, error: SESSION_ERROR } },
+    } as never);
+  }
+
+  it("queues the recall and rides it on the next user message — surviving a slash command that replaces the text", async () => {
+    // A session failure has no tool result to carry the block. It must wait
+    // (TTL) for a cache-safe carrier. The `/doc`, `/wiki` and `/quirk`
+    // handlers REPLACE parts[0].text wholesale and return early — a block
+    // appended BEFORE them would be deleted but counted as delivered.
+    const { hooks, qDeps } = queuedHarness();
+    await seedRecalledQuirk(qDeps);
+    await fireSessionFailure(hooks, "session-queue");
+
+    const chat = hooks["chat.message"];
+    assert.ok(chat);
+    const msg = (sessionID: string, text: string) => ({
+      message: { id: "m", role: "user", sessionID, parts: [{ type: "text", text }] },
+      parts: [{ type: "text", text, id: "p", messageID: "m", sessionID }],
+    });
+
+    // 1) Slash command: handler replaces the text and returns early. The
+    //    queued block must NOT be reported as delivered here.
+    const slash = msg("session-queue", "/doc start");
+    await chat({ sessionID: "session-queue" } as never, slash as never);
+    assert.ok(
+      !(slash.parts[0] as { text: string }).text.includes("provider overloaded"),
+      "a slash command must not consume the queued block",
+    );
+
+    // 2) The next plain user message carries it — append, message preserved.
+    const plain = msg("session-queue", "continue the refactor");
+    await chat({ sessionID: "session-queue" } as never, plain as never);
+    const plainText = (plain.parts[0] as { text: string }).text;
+    assert.ok(plainText.startsWith("continue the refactor"), "the user's own text must be preserved");
+    assert.match(plainText, /provider overloaded/, "the queued recall block must ride the user message");
+
+    // 3) Delivered exactly once — the queue is drained.
+    const plain2 = msg("session-queue", "and now run the tests");
+    await chat({ sessionID: "session-queue" } as never, plain2 as never);
+    assert.ok(
+      !(plain2.parts[0] as { text: string }).text.includes("provider overloaded"),
+      "the queued block must not be delivered twice",
+    );
+  });
+
+  it("flushes a queued session block onto the next tool result instead", async () => {
+    const { hooks, qDeps } = queuedHarness();
+    await seedRecalledQuirk(qDeps);
+    await fireSessionFailure(hooks, "session-queue-tool");
+
+    const after = hooks["tool.execute.after"];
+    assert.ok(after);
+    const delivered = { title: "bash", output: "hello\n", metadata: {} };
+    await after(
+      { tool: "bash", sessionID: "session-queue-tool", callID: "call-1", status: "completed" } as never,
+      delivered as never,
+    );
+
+    assert.ok(delivered.output.startsWith("hello\n"), "the tool's own output must be preserved");
+    assert.match(delivered.output, /provider overloaded/, "the queued block rides the next tool result");
+
+    // Drained: a later tool result must not repeat it.
+    const next = { title: "bash", output: "again\n", metadata: {} };
+    await after(
+      { tool: "bash", sessionID: "session-queue-tool", callID: "call-2", status: "completed" } as never,
+      next as never,
+    );
+    assert.ok(!next.output.includes("provider overloaded"), "delivery happens once");
+  });
+
+  it("never touches the system prompt on the session-error path", async () => {
+    const { hooks, qDeps } = queuedHarness();
+    await seedRecalledQuirk(qDeps);
+    await fireSessionFailure(hooks, "session-queue-sys");
+
+    const transform = hooks["experimental.chat.system.transform"];
+    assert.ok(transform);
+    const output = { system: [] as string[] };
+    await transform(
+      { sessionID: "session-queue-sys", model: { providerID: "test", modelID: "test" }, tools: {} } as never,
+      output as never,
+    );
+    assert.equal(
+      output.system.find((s) => /provider overloaded|Tool error/i.test(s)),
+      undefined,
+      "the queued session block must not surface in the system prompt (prompt-cache stability)",
+    );
   });
 });

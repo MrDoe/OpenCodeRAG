@@ -498,20 +498,20 @@ describe("ragPlugin", () => {
     assert.match(structured.output, /login/);
   });
 
-  it("passes normalized fileExtensions as a hard filter to retrieval", async () => {
+  it("applies code-search and normalized extension filters to retrieval", async () => {
     const results = [
       makeResult("chunk-1", "src/auth.ts", 10, 25, "typescript", "export function login() { return 'token'; }", 0.91),
       makeResult("chunk-2", "src/app.py", 1, 10, "python", "def login(): pass", 0.82),
     ];
 
-    let seenFilter: MetadataFilter | undefined;
+    const seenFilters: MetadataFilter[] = [];
     const retrieve = async (
       _query: string,
       _embedder: EmbeddingProvider,
       _store: VectorStore,
       options?: RetrieveOptions
     ): Promise<SearchResult[]> => {
-      seenFilter = options?.filter;
+      if (options?.filter) seenFilters.push(options.filter);
       return results;
     };
 
@@ -534,8 +534,16 @@ describe("ragPlugin", () => {
       { query: "login", fileExtensions: ["ts", ".PY"] },
       makeToolContext() as never
     );
+    await semTool.execute(
+      { query: "login" },
+      makeToolContext() as never
+    );
 
-    assert.deepEqual(seenFilter?.fileExtensions, [".ts", ".py"]);
+    assert.equal(seenFilters.length, 2);
+    assert.deepEqual(seenFilters[0]?.kinds, [""]);
+    assert.deepEqual(seenFilters[0]?.fileExtensions, [".ts", ".py"]);
+    assert.deepEqual(seenFilters[1]?.kinds, [""]);
+    assert.equal(seenFilters[1]?.fileExtensions, undefined);
     const structured = result as { metadata?: Record<string, unknown> };
     assert.deepEqual(structured.metadata?.fileExtensions, ["ts", ".PY"]);
   });
@@ -1108,6 +1116,76 @@ describe("ragPlugin", () => {
     assert.match(quirks[0]!.content, /Unknown tool/);
     assert.match(quirks[1]!.content, /no such file/);
     assert.match(quirks[2]!.content, /permission denied/);
+  });
+
+  it("appends the long-running-shell nudge to the command's own result, not the system prompt", async () => {
+    // Issue #47: the nudge used to be unshifted onto the system prompt of the
+    // NEXT request — rewriting the provider's cached prompt prefix after
+    // every slow foreground command and forcing a full re-prefill. It now
+    // rides on the command's own delivered result (the newest content), which
+    // the V2 adapter folds back into the event.
+    const store = new InMemoryVectorStore();
+    const embedder: EmbeddingProvider = {
+      name: "test",
+      embed: async (texts) => texts.map(() => [0.1, 0.2, 0.3, 0.4]),
+    };
+    const hooks = createRagHooks({
+      cfg: makeConfig({
+        openCode: {
+          ...DEFAULT_CONFIG.openCode,
+          shell: {
+            ...(DEFAULT_CONFIG.openCode.shell ?? {}),
+            longRunningThresholdMs: 5,
+            captureLongRunningQuirk: false,
+          },
+        },
+      }),
+      storePath: "memory://shell-nudge-1",
+      logFilePath: path.join(tmpdir(), "opencode-rag.log"),
+      store,
+      embedder,
+      keywordIndex: new KeywordIndex(),
+      worktree: testWorktree,
+    });
+
+    const before = hooks["tool.execute.before"];
+    const after = hooks["tool.execute.after"];
+    assert.ok(before && after);
+
+    const command = "npm run build";
+    await before(
+      { tool: "bash", sessionID: "session-nudge", callID: "call-1" } as never,
+      { args: { command } } as never,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const delivered = { title: "bash", output: "built ok\n", metadata: {} };
+    await after(
+      { tool: "bash", sessionID: "session-nudge", callID: "call-1", status: "completed" } as never,
+      delivered as never,
+    );
+
+    assert.ok(delivered.output.startsWith("built ok\n"), "the command's own output must be preserved");
+    assert.match(delivered.output, /foreground shell command took \d+(\.\d)?s/);
+    assert.match(delivered.output, /background: true/);
+
+    // The next model request must NOT see the nudge in the system prompt.
+    const systemHook = hooks["experimental.chat.system.transform"];
+    assert.ok(systemHook);
+    const output = { system: [] as string[] };
+    await systemHook(
+      {
+        sessionID: "session-nudge",
+        model: { providerID: "test", modelID: "test" },
+        tools: { search_semantic: { description: "d", input: {} } },
+      } as never,
+      output as never,
+    );
+    assert.equal(
+      output.system.find((s) => /foreground shell command took/.test(s)),
+      undefined,
+      "the nudge must never ride on the system prompt (prompt-cache stability)",
+    );
   });
 
   it("auto-injects the quirk matching the user's message and logs the decision", async () => {

@@ -1027,7 +1027,7 @@ export const SETTINGS_SECTIONS: SettingSection[] = [
       }),
       boolean(["memory", "injectOnToolError"], "Inject after tool errors", {
         advanced: true,
-        description: "After a failed tool call, recall matching quirks and inject them into the next request.",
+        description: "After a failed tool call, recall matching quirks and append them to the failing call's own result (prompt-cache safe).",
       }),
       number(["memory", "toolErrorMinScore"], "Tool-error min score", {
         advanced: true,

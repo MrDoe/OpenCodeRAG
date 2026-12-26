@@ -12,6 +12,7 @@ import path from "node:path";
 import { c, resolveCliContext, cleanupContext } from "../format.js";
 import type { CliOptions } from "../types.js";
 import type { DecisionConfig } from "../../core/config.js";
+import { CODE_SEARCH_FILTER } from "../../core/interfaces.js";
 
 /**
  * Register the `eval:sessions` command on the given Commander program.
@@ -296,6 +297,7 @@ export function registerEvalGateCommand(program: Command): void {
           testKeywordDemotion: hybrid?.testKeywordDemotion,
           hybridEnabled: hybrid?.enabled,
           queryPrefix: ctx.config.embedding.queryPrefix,
+          filter: CODE_SEARCH_FILTER,
         };
         const { retrieve } = await import("../../retriever/retriever.js");
 

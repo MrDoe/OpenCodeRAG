@@ -13,7 +13,8 @@
  * | `tool` map                   | `ctx.tool.transform(...)`                |
  * | `chat.message`               | `ctx.session.hook("prompt", ...)`        |
  * | `experimental.chat.system.transform` | `ctx.session.hook("context", ...)` |
- * | `tool.execute.after`         | `ctx.tool.hook("execute.after", ...)`    |
+ * | `tool.execute.after`         | `ctx.tool.hook("execute.after", ...)` — text mutations by the V1 hook are
+ * |                              |   written back to the delivered result (issue #47) |
  * | `event`                      | `ctx.event.subscribe({ signal })`        |
  *
  * Additional V2-only registrations (no V1 equivalent):
@@ -211,6 +212,85 @@ export function extractStructuredOutput(output: unknown): string | undefined {
   if (!output || typeof output !== "object") return undefined;
   const text = (output as { output?: unknown }).output;
   return typeof text === "string" && text.length > 0 ? text : undefined;
+}
+
+/**
+ * Fold a text mutation made by the V1 `tool.execute.after` hook back into the
+ * V2 event so the extra text reaches the model inside the delivered result.
+ *
+ * Issue #47: per-turn blocks (tool-error quirk recall, long-shell nudge) used
+ * to ride on the system prompt, which rewrote the provider's cached prefix
+ * and forced a full re-prefill. They are now appended to the tool call's own
+ * result — the newest content at the END of the conversation, where an edit
+ * costs no cache. This is the write-back half of that move; OpenCode's own
+ * promise-plugin adapter does the equivalent (`event.result = adapted.result`
+ * / `event.error = adapted.error`), which is the evidence that the core
+ * honors a mutated event after `execute.after` hooks run.
+ *
+ * Completed branch: original content parts are preserved and the delta is
+ * appended as one new trailing text part; if the parts are unrecognizable or
+ * the hook rewrote rather than appended, `content` is replaced with the full
+ * text. Error branch: the message the hook saw is replaced with the appended
+ * text on whichever carrier the event uses. If no shape matches, the
+ * mutation is dropped (the V1-side handler already logged its intent — a lost
+ * nudge must never corrupt the error payload).
+ */
+export function applyToolAfterMutations(
+  ev: V2ToolExecuteAfterEvent,
+  originalText: string,
+  finalText: string,
+): void {
+  if (finalText === originalText) return;
+  if (ev.status === "completed") {
+    const prev = ev.result?.content;
+    let content: string | unknown[];
+    if (originalText === "" || prev === undefined || typeof prev === "string") {
+      content = finalText;
+    } else if (Array.isArray(prev) && finalText.startsWith(originalText)) {
+      // Pure append: keep the original parts, add one trailing text part.
+      content = [...prev, { type: "text", text: finalText.slice(originalText.length).replace(/^\s+/, "") }];
+    } else {
+      // The hook rewrote rather than appended — REPLACE the content with the
+      // full text. Appending it would duplicate everything before the edit.
+      content = finalText;
+    }
+    ev.result = { ...ev.result, content };
+    return;
+  }
+  // Error branch — fold the appended text back into the SAME carrier that
+  // `extractToolErrorText` read from: the event's `error`/`message` or the
+  // result's `error`/`message` (the official adapter writes back
+  // `event.error`; older/alternate shapes put the text on `event.message`
+  // or inside `result`). If no carrier is recognizable, the mutation is
+  // dropped rather than corrupting the error payload.
+  const textOf = (v: unknown): string | undefined => {
+    if (typeof v === "string") return v;
+    if (v && typeof v === "object" && typeof (v as { message?: unknown }).message === "string") {
+      return (v as { message: string }).message;
+    }
+    return undefined;
+  };
+  const resultCarriers = ev.result as { error?: unknown; message?: unknown } | undefined;
+  const carriers: Array<{ read: unknown; write: (value: unknown) => void }> = [
+    { read: ev.error, write: (t) => { ev.error = t; } },
+    { read: ev.message, write: (t) => { ev.message = t; } },
+    { read: resultCarriers?.error, write: (t) => { ev.result = { ...resultCarriers, error: t }; } },
+    { read: resultCarriers?.message, write: (t) => { ev.result = { ...resultCarriers, message: t }; } },
+  ];
+  // Prefer the carrier that actually held the text the hook saw (so the fold
+  // lands where the model will read it); otherwise the first carrier whose
+  // shape is writable, in the same priority order the extractor uses.
+  const carrier =
+    (originalText !== "" && carriers.find((c) => textOf(c.read) === originalText)) ||
+    carriers.find((c) => textOf(c.read) !== undefined);
+  if (carrier) {
+    const read = carrier.read;
+    carrier.write(
+      read !== null && typeof read === "object"
+        ? { ...(read as Record<string, unknown>), message: finalText }
+        : finalText,
+    );
+  }
 }
 
 /**
@@ -740,6 +820,19 @@ export async function registerRagPluginV2(
           : extractContentText(result?.content) ??
             extractStructuredOutput(result?.output) ??
             (result?.output !== undefined ? JSON.stringify(result.output) : "");
+        // The V1 hook may append text to `output.output` (tool-error quirk
+        // recall, long-shell nudge — issue #47). Hold the object by reference
+        // and fold any mutation back into the event so the delivered result
+        // carries it, exactly like OpenCode's own promise-plugin adapter
+        // (`event.result = adapted.result`).
+        const v1Output = {
+          output: outputText,
+          // The metadata carries the structured exit code
+          // (`{ status, truncated, exit }` for the shell tool) — the most
+          // reliable failure signal there is, and it is not text.
+          metadata: result?.metadata,
+          error: isError ? outputText : undefined,
+        };
         await toolAfterHook(
           {
             sessionID: ev.sessionID,
@@ -747,14 +840,12 @@ export async function registerRagPluginV2(
             callID: ev.id,
             status: isError ? "error" : "completed",
           } as never,
-          {
-            output: outputText,
-            // The metadata carries the structured exit code
-            // (`{ status, truncated, exit }` for the shell tool) — the most
-            // reliable failure signal there is, and it is not text.
-            metadata: result?.metadata,
-            error: isError ? outputText : undefined,
-          } as never,
+          v1Output as never,
+        );
+        applyToolAfterMutations(
+          ev,
+          outputText,
+          typeof v1Output.output === "string" ? v1Output.output : outputText,
         );
       } catch {
         // Non-critical — must never throw

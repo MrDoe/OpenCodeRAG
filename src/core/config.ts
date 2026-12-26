@@ -461,8 +461,11 @@ export interface MemoryConfig {
   /** Lexical similarity threshold (0-1) above which a candidate is considered a duplicate and skipped. */
   autoCaptureDedupThreshold: number;
   /**
-   * Inject matching quirks into the next model request after a FAILED tool call
-   * (default true). Failed calls are also appended to the auto-capture pipeline,
+   * After a FAILED tool call, recall matching quirks and append them to the
+   * failing call's own result — the model reads them in the next request
+   * without the plugin ever rewriting the provider's cached prompt prefix
+   * (issue #47). They must never be flushed into the system prompt.
+   * Failed calls are also appended to the auto-capture pipeline,
    * so recurring errors can become quirks.
    */
   injectOnToolError: boolean;

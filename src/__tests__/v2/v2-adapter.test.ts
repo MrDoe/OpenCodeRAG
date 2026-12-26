@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  applyToolAfterMutations,
   extractContentText,
   extractStructuredOutput,
   registerRagPluginV2,
@@ -45,6 +46,130 @@ describe("extractContentText", () => {
     assert.equal(extractContentText([]), undefined);
     assert.equal(extractContentText(undefined), undefined);
     assert.equal(extractContentText([{ type: "image" }]), undefined);
+  });
+});
+
+describe("applyToolAfterMutations (issue #47 write-back)", () => {
+  const completedEvent = (content: string | unknown[]) => ({
+    tool: "bash",
+    sessionID: "ses_1",
+    id: "call-1",
+    status: "completed" as const,
+    result: { content, metadata: { exit: 0 } },
+  });
+
+  it("appends a trailing text part for a pure append, keeping the original parts", () => {
+    const parts = [
+      { type: "text", text: "build failed\n" },
+      { type: "text", text: "Exited with code 9" },
+    ];
+    const ev = completedEvent(parts);
+    const original = "build failed\n\nExited with code 9";
+    applyToolAfterMutations(ev as never, original, original + "\n\n⚠ quirk block");
+    const content = ev.result?.content as Array<{ type: string; text?: string }>;
+    assert.equal(content.length, 3, "the delta must arrive as one new trailing part");
+    assert.deepEqual(content.slice(0, 2), parts, "original parts must be untouched");
+    assert.equal(content[2]!.text, "⚠ quirk block");
+    assert.deepEqual((ev.result as { metadata?: unknown }).metadata, { exit: 0 }, "metadata survives");
+  });
+
+  it("replaces string content with the full text", () => {
+    const ev = completedEvent("plain");
+    applyToolAfterMutations(ev as never, "plain", "plain\n\nappended");
+    assert.equal(ev.result?.content, "plain\n\nappended");
+  });
+
+  it("REPLACES content on a rewrite instead of appending the full text (duplicate-content regression)", () => {
+    // The hook trimmed/rewrote the text instead of appending to the end:
+    // there is no common prefix, so the only safe fold is a full replacement.
+    // Appending the rewritten text to the original parts would ship every
+    // line twice.
+    const parts = [{ type: "text", text: "one\n" }, { type: "text", text: "two" }];
+    const ev = completedEvent(parts);
+    applyToolAfterMutations(ev as never, "one\n\ntwo", "one\nTWO (rewritten)");
+    const content = ev.result?.content as unknown;
+    assert.equal(content, "one\nTWO (rewritten)", "a rewrite replaces the content outright");
+    assert.ok(!Array.isArray(content), "the original parts must not be kept next to the rewrite");
+  });
+
+  it("leaves the event untouched when the text did not change", () => {
+    const parts = [{ type: "text", text: "same" }];
+    const ev = completedEvent(parts);
+    const before = ev.result;
+    applyToolAfterMutations(ev as never, "same", "same");
+    assert.equal(ev.result, before, "identity must survive a no-op hook");
+  });
+
+  it("folds mutations into the error message on the error branch", () => {
+    const ev = {
+      tool: "write",
+      sessionID: "ses_1",
+      id: "call-9",
+      status: "error" as const,
+      error: { _tag: "Tool.Error", message: "Unknown tool 'write'", metadata: { a: 1 } },
+    };
+    const original = "Unknown tool 'write'";
+    applyToolAfterMutations(ev as never, original, original + "\n\n⚠ quirk block");
+    assert.equal((ev.error as { message: string }).message, original + "\n\n⚠ quirk block");
+    assert.equal((ev.error as { metadata: { a: number } }).metadata.a, 1, "error metadata survives");
+  });
+
+  it("folds the mutation into the RESULT's error carrier, not just the event's", () => {
+    // extractToolErrorText reads `result.error` when the event carries no
+    // top-level error text; a fold that only touched `ev.error` would be
+    // silently invisible to the model in this shape.
+    const ev = {
+      tool: "write",
+      sessionID: "ses_1",
+      id: "call-9",
+      status: "error" as const,
+      result: { error: { _tag: "Tool.Error", message: "boom at line 3" } },
+    };
+    applyToolAfterMutations(ev as never, "boom at line 3", "boom at line 3\n\n⚠ quirk block");
+    const carrier = (ev.result as { error: { message: string } }).error;
+    assert.equal(carrier.message, "boom at line 3\n\n⚠ quirk block");
+    assert.equal((carrier as { _tag?: string })._tag, "Tool.Error", "carrier tag preserved");
+    assert.equal((ev as { error?: unknown }).error, undefined, "no phantom carrier may be created");
+  });
+
+  it("folds the mutation into the RESULT's message carrier when that is the source", () => {
+    const ev = {
+      tool: "write",
+      sessionID: "ses_1",
+      id: "call-9",
+      status: "error" as const,
+      result: { message: "schema rejected" },
+    };
+    applyToolAfterMutations(ev as never, "schema rejected", "schema rejected\n\nappended");
+    assert.equal((ev.result as { message: string }).message, "schema rejected\n\nappended");
+  });
+
+  it("prefers the carrier that actually held the text over a merely writable one", () => {
+    // `ev.error` has a writable shape but different text; the real carrier
+    // is `ev.message`. Folding into the wrong one would hide the block.
+    const ev = {
+      tool: "write",
+      sessionID: "ses_1",
+      id: "call-9",
+      status: "error" as const,
+      error: { _tag: "Tool.Error", message: "unrelated preamble" },
+      message: "the real failure",
+    };
+    applyToolAfterMutations(ev as never, "the real failure", "the real failure\n\nblock");
+    assert.equal(ev.message, "the real failure\n\nblock");
+    assert.equal((ev.error as { message: string }).message, "unrelated preamble");
+  });
+
+  it("drops the mutation instead of corrupting an unrecognized error shape", () => {
+    const ev = {
+      tool: "write",
+      sessionID: "ses_1",
+      id: "call-9",
+      status: "error" as const,
+      error: 42,
+    };
+    applyToolAfterMutations(ev as never, "", "queued block");
+    assert.equal(ev.error, 42, "an unknown error shape must be left alone");
   });
 });
 

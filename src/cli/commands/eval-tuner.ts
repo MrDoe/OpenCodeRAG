@@ -7,6 +7,7 @@ import path from "node:path";
 import { c, resolveCliContext, cleanupContext, logCliError } from "../format.js";
 import type { CliOptions } from "../types.js";
 import type { TuningCandidate, TuningMetric } from "../../eval/tuner.js";
+import { CODE_SEARCH_FILTER } from "../../core/interfaces.js";
 
 /** Options for the `eval:tune` command. */
 interface EvalTuneOptions extends CliOptions {
@@ -163,6 +164,7 @@ export function registerEvalTuneCommand(program: Command): void {
               testKeywordDemotion: hybrid?.testKeywordDemotion,
               hybridEnabled: hybrid?.enabled,
               queryPrefix: ctx!.config.embedding.queryPrefix,
+              filter: CODE_SEARCH_FILTER,
             }),
           log: (line) => console.log(line),
         });
@@ -227,7 +229,7 @@ export function registerEvalTuneCommand(program: Command): void {
           labels,
           root: cwd,
           retrieveKeyword: async (label) =>
-            ctx!.keywordIndex.search(label.query, (base.topK ?? 20) * 3),
+            ctx!.keywordIndex.search(label.query, (base.topK ?? 20) * 3, CODE_SEARCH_FILTER),
           retrieveVector: async (label) =>
             retrieve(label.query, ctx!.embedder, ctx!.store, {
               topK: base.topK,
@@ -235,6 +237,7 @@ export function registerEvalTuneCommand(program: Command): void {
               keywordIndex: undefined,
               keywordWeight: 0,
               queryPrefix: ctx!.config.embedding.queryPrefix,
+              filter: CODE_SEARCH_FILTER,
             }),
           retrieveFused: async (label) =>
             retrieve(label.query, ctx!.embedder, ctx!.store, {
@@ -247,6 +250,7 @@ export function registerEvalTuneCommand(program: Command): void {
               testKeywordDemotion: hybrid?.testKeywordDemotion,
               hybridEnabled: hybrid?.enabled,
               queryPrefix: ctx!.config.embedding.queryPrefix,
+              filter: CODE_SEARCH_FILTER,
             }),
         });
         console.log(`\n  ${c.heading("Signal split")} ${c.dim("(file level, current config, minScore=0 for the single signals)")}`);

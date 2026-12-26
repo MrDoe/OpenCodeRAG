@@ -92,9 +92,8 @@ import { parseSetupFlags, setupPhaseSkipped, SKIPPABLE_SETUP_PHASES } from "./co
 const MAX_SESSION_MAP_SIZE = 50;
 /** Maximum tool results kept per session (for quirk extraction). */
 const MAX_SESSION_TOOL_RESULTS = 20;
-/** Pending tool-error quirk blocks older than this (ms) are dropped instead of injected. */
+/** Session-level error blocks older than this (ms) are dropped, not delivered. */
 const TOOL_ERROR_PENDING_TTL_MS = 120_000;
-const SHELL_NUDGE_TTL_MS = 60_000;
 /** How long the tool-error quirk list is cached before it is re-read (ms). */
 const TOOL_GOTCHA_CACHE_MS = 30_000;
 
@@ -1011,17 +1010,23 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
   const sessionToolResults = new Map<string, { tool: string; output: string }[]>();
   // Foreground shell-call timing for the long-running-command feature.
   const sessionShellStart = new Map<string, { sessionID: string; start: number; command: string }>();
-  const sessionPendingShellNudge = new Map<string, { text: string; ts: number }>();
   const sessionShellLongCount = new Map<string, number>();
   const sessionTranscript = new Map<string, CaptureExchange[]>();
   // Track quirk IDs already injected per session to avoid duplicate injection
   const sessionInjectedQuirks = new Map<string, Set<string>>();
-  // Tool-error quirk path: per-session injection state (cooldown/budget) and the
-  // block pending for the next model request.
+  // Tool-error quirk path: per-session injection state (cooldown/budget).
+  // Recalled blocks are delivered from `tool.execute.after` onto the failing
+  // call's own result (see issue #47).
   const sessionToolErrorState = new Map<string, ToolErrorInjectionState>();
   // Tool-error quirk creation: per-session budget/cooldown for the quirks the
   // plugin writes itself when a failure has no matching memory.
   const sessionToolErrorCreateState = new Map<string, ToolErrorCreateState>();
+  // Blocks recalled for SESSION-level failures (a failed model/provider call —
+  // no tool result to ride on). They wait briefly for the next tool result or
+  // user message of their session, which is cache-safe: appending to the NEWEST
+  // content never rewrites the provider's cached prompt prefix (issue #47).
+  // They must never be flushed into the system prompt — that is what dropped
+  // the cache on every request around an intercepted error.
   const sessionPendingToolErrorQuirk = new Map<string, { block: string; ts: number }>();
   // Tool-gotcha cache: the tool-error quirks change rarely, so the audit log is
   // read at most every TOOL_GOTCHA_CACHE_MS instead of on every model request.
@@ -1131,7 +1136,10 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
         const topK = args.topK ?? effectiveCfg.retrieval.topK;
         const explain = args.explain ?? false;
         const fileExtensions = normalizeFileExtensions(args.fileExtensions);
-        const filter: MetadataFilter | undefined = fileExtensions.length > 0 ? { fileExtensions } : undefined;
+        const filter: MetadataFilter = {
+          ...CODE_SEARCH_FILTER,
+          ...(fileExtensions.length > 0 ? { fileExtensions } : {}),
+        };
         const results = await loadRetrievedResults(query, embedder, store, effectiveCfg, dependencies.retrieve, topK, undefined, keywordIndex, effectiveCfg.embedding.queryPrefix, explain, filter, getRerankerFor(effectiveCfg.reranking) ?? undefined, effectiveCfg.reranking);
 
         if (results.length === 0) {
@@ -1408,13 +1416,29 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
   });
 
   /**
-   * Handle an intercepted error: recall the quirks that cover it and inject
-   * the best match into the NEXT model request; create a quirk when nothing
-   * in memory covers the failure.
+   * Append a block to a tool call's delivered output text. V1 contract:
+   * `output.output` is the string the host forwards to the model; the V2
+   * adapter folds mutations of it back into the delivered result (see
+   * `applyToolAfterMutations`). This is the cache-safe delivery surface for
+   * per-turn blocks — the newest content at the END of the conversation
+   * (issue #47).
+   */
+  const appendBlockToToolOutput = (current: unknown, block: string): string => {
+    const base = typeof current === "string" ? current : "";
+    return base.length > 0 ? `${base}\n\n${block}` : block;
+  };
+
+  /**
+   * Handle an intercepted error: recall the quirks that cover it and RETURN a
+   * formatted block for the caller to deliver at a cache-safe position — for
+   * tool failures, appended to the failing call's own result, which reaches
+   * the model in the next request without rewriting the prompt prefix
+   * (issue #47); create a quirk when nothing in memory covers the failure.
    *
    * `source` names the surface the failure came from: `host` (the host
    * rejected the call), `output` (the call was reported as successful but its
-   * output reports a failure) and `session` (a model/provider error).
+   * output reports a failure) and `session` (a model/provider error — the
+   * only source with no tool result to ride on, handled by the caller).
    * `causeClassOverride` supplies a stable cause class when the generic
    * classifier cannot derive one — the exact duplicate check needs it, and an
    * output-derived failure (raw stderr) is too varied for the classifier
@@ -1424,7 +1448,8 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
     info: ToolErrorInfo,
     source: ErrorSource,
     causeClassOverride?: string,
-  ): Promise<void> => {
+  ): Promise<string | undefined> => {
+    let deliveredBlock: string | undefined;
     const memCfg = getEffectiveCfg().memory;
     if (!memCfg?.enabled || !memCfg.injectOnToolError) return;
     if (source !== "host" && !memCfg.interceptAllErrors) return;
@@ -1571,19 +1596,11 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
 
         const finalHits = createdHit ? [...hits, createdHit] : hits;
         if (finalHits.length > 0) {
-          boundedSet(
-            sessionPendingToolErrorQuirk,
-            sessionID,
-            {
-              block: formatToolErrorQuirkBlock(info, finalHits, {
-                heading: createdHit
-                  ? `⚠ **Tool error** \`${info.tool}\` — quirk memory (incl. newly recorded):`
-                  : undefined,
-              }),
-              ts: Date.now(),
-            },
-            MAX_SESSION_MAP_SIZE,
-          );
+          deliveredBlock = formatToolErrorQuirkBlock(info, finalHits, {
+            heading: createdHit
+              ? `⚠ **Tool error** \`${info.tool}\` — quirk memory (incl. newly recorded):`
+              : undefined,
+          });
         }
         appendDebugLog(options.logFilePath, {
           scope: "quirk.tool-error",
@@ -1600,6 +1617,7 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
           message: `tool error "${info.tool}": skipped (recall timed out after ${budgetMs}ms)`,
         });
       }
+      return deliveredBlock;
   };
 
   return {
@@ -1637,7 +1655,14 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
           const detected = detectSessionError(payload?.error);
           if (sessionID && detected) {
             const info: ToolErrorInfo = { tool: "session", error: detected.text, sessionID };
-            await interceptError(info, "session", detected.causeClass);
+            const block = await interceptError(info, "session", detected.causeClass);
+            // A session-level failure has no tool result to ride on. Queue it
+            // for the next tool result or user message of this session
+            // instead of touching the system prompt (issue #47).
+            if (block) {
+              boundedSet(sessionPendingToolErrorQuirk, sessionID, { block, ts: Date.now() }, MAX_SESSION_MAP_SIZE);
+              toastInjection("Recalled quirk memory for the failed execution; it rides on the next tool result or message.");
+            }
           }
         }
       } catch {
@@ -1754,11 +1779,64 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
         const results = sessionToolResults.get(input.sessionID) ?? [];
         results.push({ tool: input.tool, output: output.output ?? "" });
 
+        // Failed tool calls: feed the auto-capture pipeline (learning loop) and
+        // recall matching quirks — the recalled block is appended to the
+        // failing call's own result, which is the newest content the next
+        // model request reads (cache-safe; see issue #47).
+        // `output.error` is set by the V2 adapter's error branch; the status
+        // check keeps this working if a runtime reports errors via input only.
+        const errorText = output.error ?? (input.status === "error" ? output.output : undefined);
+        appendDebugLog(options.logFilePath, {
+          scope: "quirk.tool-error",
+          message: `tool "${input.tool}" status=${input.status ?? "unset"} error=${errorText ? "yes" : "no"}`,
+          severity: "debug",
+        }, getEffectiveCfg().logging.level);
+        if (errorText && errorText.length > 0) {
+          const info: ToolErrorInfo = { tool: input.tool, error: errorText, sessionID: input.sessionID };
+          results.push(toToolErrorCaptureEntry(info));
+          const block = await interceptError(info, "host");
+          if (block) {
+            output.output = appendBlockToToolOutput(output.output, block);
+            toastInjection("Recalled quirk memory for the failed tool call and appended it to the tool result.");
+          }
+        } else if (input.status !== "error") {
+          // The host reported SUCCESS. The failure may still be in the output:
+          // a command that exits non-zero, a script that raises, a file that
+          // cannot be read. Those are the most common real failures in an
+          // agent session, and they used to be invisible — the host reports
+          // them as `status=completed`.
+          const memCfg = getEffectiveCfg().memory;
+          if (memCfg?.enabled && memCfg.interceptAllErrors) {
+            const detected = detectOutputError(input.tool, output.output ?? "", {
+              exitCode: extractExitCode(output.metadata),
+            });
+            if (detected) {
+              appendDebugLog(options.logFilePath, {
+                scope: "quirk.tool-error",
+                message: `tool "${input.tool}" status=completed but its output reports a failure (${detected.causeClass ?? "unknown"})`,
+              });
+              const info: ToolErrorInfo = { tool: input.tool, error: detected.text, sessionID: input.sessionID };
+              results.push(toToolErrorCaptureEntry(info));
+              const block = await interceptError(info, "output", detected.causeClass);
+              if (block) {
+                output.output = appendBlockToToolOutput(output.output, block);
+                toastInjection("Recalled quirk memory for the failed tool call and appended it to the tool result.");
+              }
+            }
+          }
+        }
+
         // Long-running shell command handling: measure foreground duration and,
-        // when it exceeds the configured threshold, nudge the agent next turn
-        // (and optionally record a quirk) so repeated foreground runs become
-        // visible. True auto-backgrounding is an OpenCode-core feature; this is
-        // the in-plugin approximation.
+        // when it exceeds the configured threshold, append a nudge to THIS
+        // command's own result (and optionally record a quirk) so repeated
+        // foreground runs become visible. The model reads the nudge in the
+        // next request without the plugin ever touching the system prompt —
+        // an unshifted per-turn block there rewrote the provider's cached
+        // prefix and dropped the cache after every slow call (issue #47).
+        // True auto-backgrounding is an OpenCode-core feature; this is the
+        // in-plugin approximation. Runs AFTER the failure detection above: the
+        // nudge quotes the command line, and the detector must only ever see
+        // the tool's own output.
         try {
           const toolName = String(input.tool ?? "").toLowerCase();
           if (toolName === "shell" || toolName === "bash") {
@@ -1772,10 +1850,10 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
               const durSec = (durationMs / 1000).toFixed(1);
               const cmd = startInfo?.command || "(unknown command)";
               const nudgeText =
-                `⚠ The previous foreground shell command took ${durSec}s ` +
+                `⚠ This foreground shell command took ${durSec}s ` +
                 `(\`${cmd}\`). Prefer \`background: true\` or an explicit \`timeout\` for commands expected to exceed ` +
-                `${Math.round(thresholdMs / 1000)}s; press Ctrl+B to background an already-running call.`;
-              sessionPendingShellNudge.set(input.sessionID, { text: nudgeText, ts: Date.now() });
+                `${Math.round(thresholdMs / 1000)}s; press Ctrl+B to background a running call.`;
+              output.output = appendBlockToToolOutput(output.output, nudgeText);
 
               if (shellCfg?.captureLongRunningQuirk !== false) {
                 // Bound per-session recording to avoid runaway quirk spam.
@@ -1802,41 +1880,22 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
           // Non-critical — must never throw
         }
 
-        // Failed tool calls: feed the auto-capture pipeline (learning loop) and
-        // recall matching quirks for injection into the next model request.
-        // `output.error` is set by the V2 adapter's error branch; the status
-        // check keeps this working if a runtime reports errors via input only.
-        const errorText = output.error ?? (input.status === "error" ? output.output : undefined);
-        appendDebugLog(options.logFilePath, {
-          scope: "quirk.tool-error",
-          message: `tool "${input.tool}" status=${input.status ?? "unset"} error=${errorText ? "yes" : "no"}`,
-          severity: "debug",
-        }, getEffectiveCfg().logging.level);
-        if (errorText && errorText.length > 0) {
-          const info: ToolErrorInfo = { tool: input.tool, error: errorText, sessionID: input.sessionID };
-          results.push(toToolErrorCaptureEntry(info));
-          await interceptError(info, "host");
-        } else if (input.status !== "error") {
-          // The host reported SUCCESS. The failure may still be in the output:
-          // a command that exits non-zero, a script that raises, a file that
-          // cannot be read. Those are the most common real failures in an
-          // agent session, and they used to be invisible — the host reports
-          // them as `status=completed`.
-          const memCfg = getEffectiveCfg().memory;
-          if (memCfg?.enabled && memCfg.interceptAllErrors) {
-            const detected = detectOutputError(input.tool, output.output ?? "", {
-              exitCode: extractExitCode(output.metadata),
-            });
-            if (detected) {
-              appendDebugLog(options.logFilePath, {
-                scope: "quirk.tool-error",
-                message: `tool "${input.tool}" status=completed but its output reports a failure (${detected.causeClass ?? "unknown"})`,
-              });
-              const info: ToolErrorInfo = { tool: input.tool, error: detected.text, sessionID: input.sessionID };
-              results.push(toToolErrorCaptureEntry(info));
-              await interceptError(info, "output", detected.causeClass);
+        // Flush a block queued by a SESSION-level failure (a failed model /
+        // provider call — no tool result existed to carry it at the time).
+        // This tool result is the newest content, so appending here costs no
+        // prompt cache (issue #47). Runs AFTER the error detection above: the
+        // queued block quotes error text, and the detector must only ever
+        // see the tool's own output.
+        try {
+          const queued = sessionPendingToolErrorQuirk.get(input.sessionID);
+          if (queued) {
+            sessionPendingToolErrorQuirk.delete(input.sessionID);
+            if (Date.now() - queued.ts < TOOL_ERROR_PENDING_TTL_MS) {
+              output.output = appendBlockToToolOutput(output.output, queued.block);
             }
           }
+        } catch {
+          // Non-critical — must never throw
         }
 
         // Cap the per-session list — long sessions accumulate full tool
@@ -1961,43 +2020,17 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
         output.system.unshift(wikiMode.systemPrompt);
       }
 
-      try {
-        // Quirk auto-injection deliberately does NOT run here. Writing a
-        // per-turn quirk block into the system prompt changed the provider's
-        // cached prompt prefix on every request and forced a full re-prefill of
-        // the conversation (issue #43). Per-turn delivery stays on the
-        // `chat.message` path, which appends to the in-flight message and never
-        // rewrites earlier content.
-
-        // Tool-error quirks: flush the pending block captured in tool.execute.after.
-        // Freshness-bounded — a stale error must not leak into a later turn.
-        try {
-          const sessionId = (input as { sessionID?: string })?.sessionID;
-          if (sessionId) {
-            const pending = sessionPendingToolErrorQuirk.get(sessionId);
-            if (pending) {
-              if (Date.now() - pending.ts < TOOL_ERROR_PENDING_TTL_MS) {
-                output.system.unshift(pending.block);
-                // Visibility: the user sees that quirk memory was recalled for
-                // the failure that just happened (once per flushed block).
-                toastInjection("Recalled quirk memory for the failed tool call and injected it into the system prompt.");
-              }
-              sessionPendingToolErrorQuirk.delete(sessionId);
-            }
-            const shellNudge = sessionPendingShellNudge.get(sessionId);
-            if (shellNudge) {
-              if (Date.now() - shellNudge.ts < SHELL_NUDGE_TTL_MS) {
-                output.system.unshift(shellNudge.text);
-              }
-              sessionPendingShellNudge.delete(sessionId);
-            }
-          }
-        } catch {
-          // Non-critical — must never throw
-        }
-      } catch {
-        // Non-critical — must never throw
-      }
+      // NOTHING ephemeral may be unshifted here. Per-turn blocks in the
+      // system prompt change the first bytes of every request and force the
+      // provider to re-prefill the whole conversation: quirk auto-injection
+      // lost the cache that way (issue #43), and so did the old flush of the
+      // pending tool-error / shell-nudge blocks (issue #47). Those blocks now
+      // ride on the newest content instead — the failing tool call's own
+      // result (delivered in `tool.execute.after` via the adapter's
+      // write-back), the next tool result or user message for session-level
+      // failures, and `chat.message` appends for auto-injection. The frozen
+      // proactive gotcha block above is the one exception: it is computed
+      // once per session, so the cached prefix never changes mid-session.
     },
     async "chat.message"(input, output) {
       try {
@@ -2457,6 +2490,38 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
           } catch {
             // Non-critical — must never throw
           }
+        }
+
+        // A quirk-recall block queued by a session-level failure rides on
+        // this user message: `chat.message` appends to the newest content, so
+        // the provider's cached prompt prefix survives (issue #47). Placed
+        // AFTER the `/doc`, `/wiki` and `/quirk` handlers — those REPLACE
+        // `parts[0].text` wholesale, which would silently delete a block
+        // appended here (they `return` early, so on slash commands the block
+        // simply stays queued for the next carrier). Runs BEFORE the hotkey
+        // RAG append below so the two compose instead of overwrite.
+        try {
+          const queued = sessionPendingToolErrorQuirk.get(input.sessionID);
+          if (queued) {
+            sessionPendingToolErrorQuirk.delete(input.sessionID);
+            if (Date.now() - queued.ts < TOOL_ERROR_PENDING_TTL_MS) {
+              const parts = (output?.parts ?? (output?.message as Record<string, unknown>)?.parts) as
+                | Array<Record<string, unknown>>
+                | undefined;
+              if (Array.isArray(parts) && parts.length > 0 && typeof parts[0]?.text === "string") {
+                parts[0] = { ...parts[0], text: `${parts[0].text}\n\n${queued.block}` };
+                const msgParts = (output?.message as Record<string, unknown>)?.parts;
+                if (Array.isArray(msgParts) && msgParts !== parts) {
+                  const mfirst = msgParts[0] as Record<string, unknown> | undefined;
+                  if (mfirst && typeof mfirst.text === "string") {
+                    msgParts[0] = { ...mfirst, text: `${mfirst.text}\n\n${queued.block}` };
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Non-critical — must never throw
         }
 
         // Handle hotkey-triggered RAG injection (Ctrl+Enter / Ctrl+Alt+Enter)
