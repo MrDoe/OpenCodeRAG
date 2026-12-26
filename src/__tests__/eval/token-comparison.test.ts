@@ -170,6 +170,26 @@ describe("token comparison via session events", () => {
     // Values verified above
   });
 
+  it("pairs rag.context tagged with the USER message id positionally", () => {
+    // The chat.message producer only knows the user message id — the ids
+    // never match an assistant message event, so pairing falls back to
+    // creation order (injection ts precedes the message it informs).
+    const events: SessionEvent[] = [
+      { ts: 100, event: "session.created", sessionID: "s2", sessionTitle: "User-ids" },
+      { ts: 140, event: "rag.context", sessionID: "s2", messageID: "u1", ragInjected: true, ragChunkCount: 3, ragContextTokens: 400, ragTopScore: 0.9, ragRetrievalTimeMs: 30 },
+      { ts: 200, event: "message", sessionID: "s2", messageID: "m1", role: "assistant", modelID: "gpt-4o", tokens: { input: 3000, output: 200, reasoning: 0, cache: { read: 50, write: 0 } }, cost: 0.012, timeCreated: 150, timeCompleted: 250 },
+      { ts: 270, event: "rag.context", sessionID: "s2", messageID: "u2", ragInjected: true, ragChunkCount: 2, ragContextTokens: 300, ragTopScore: 0.85, ragRetrievalTimeMs: 25 },
+      { ts: 300, event: "message", sessionID: "s2", messageID: "m2", role: "assistant", modelID: "gpt-4o", tokens: { input: 2800, output: 150, reasoning: 0, cache: { read: 30, write: 0 } }, cost: 0.010, timeCreated: 280, timeCompleted: 350 },
+    ];
+
+    for (const ev of events) appendSessionEvent(tmpDir, ev);
+
+    const analysis = analyzeTokenUsage(tmpDir, "s2");
+    assert.equal(analysis.totals.ragContextTokens, 700);
+    assert.equal(analysis.breakdowns[0]!.ragContextTokens, 400);
+    assert.equal(analysis.breakdowns[1]!.ragContextTokens, 300);
+  });
+
   it("compareTokenAnalyses computes correct deltas", () => {
     const ragOnEvents: SessionEvent[] = [
       { ts: 100, event: "session.created", sessionID: "on", sessionTitle: "On" },

@@ -2562,6 +2562,28 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
           });
           const retrievalTimeMs = Date.now() - retrievalStart;
 
+          // rag.context telemetry: onRagContext is the ONLY producer of the
+          // `rag.context` events that every "RAG ctx" display aggregates (TUI
+          // sidebar, `eval:analyze`, Web UI). Its sole caller died with the
+          // autoInject removal (75f4184), which left those surfaces reading 0
+          // forever — see .opencode/wiki/concepts/rag-context-telemetry-zero.md.
+          // NOTE: `input.messageID` is the USER message's id; token-analysis
+          // pairs these events onto assistant messages positionally.
+          const logRagTelemetry = (chunks: SearchResult[], contextTokens: number): void => {
+            try {
+              sessionLogger.onRagContext(input.sessionID, input.messageID, {
+                chunkCount: chunks.length,
+                uniqueFiles: new Set(chunks.map((r) => r.chunk.metadata.filePath)).size,
+                contextTokens,
+                topScore: chunks[0]?.score ?? 0,
+                retrievalTimeMs,
+              });
+            } catch {
+              // Telemetry must never break injection.
+            }
+          };
+          if (results.length === 0) logRagTelemetry([], 0);
+
           if (results.length > 0) {
             let ragContext: string;
             if (pendingInjection === "files") {
@@ -2598,6 +2620,7 @@ export function createRagHooks(options: CreateRagHooksOptions): Hooks {
                   scope: "chat.message",
                   message: `injected ${pendingInjection} context into parts[0].text (text.length=${ragContext.length})`,
                 });
+                logRagTelemetry(results, countTokens(ragContext));
               }
             }
 

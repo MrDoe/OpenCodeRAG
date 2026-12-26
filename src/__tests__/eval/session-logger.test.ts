@@ -304,6 +304,171 @@ describe("createSessionLogger", () => {
     assert.strictEqual(events[0]!.sessionTitle, "My Session");
   });
 
+  // ── OpenCode V2 bus (payload in `data`, names session.*) ────────────────
+  // Shapes measured live 2026-12-26 against opencode v2.3.2 with a probe
+  // plugin subscribed to ctx.event.subscribe.
+
+  it("assembles a message event from V2 step events + execution.succeeded", () => {
+    const logger = createSessionLogger(tmpDir);
+
+    logger.onEvent({
+      type: "session.step.started",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", agent: "build", model: { id: "model-x", providerID: "prov-x" }, started: 1000 },
+      created: 1000,
+    });
+    logger.onEvent({
+      type: "session.step.ended",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", finish: "tool-calls", rawFinish: "tool_calls", cost: 0.001, tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 10, write: 1 } } },
+      created: 1100,
+    });
+    logger.onEvent({
+      type: "session.step.ended",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", finish: "stop", cost: 0.002, tokens: { input: 50, output: 30, reasoning: 0, cache: { read: 5, write: 0 } } },
+      created: 1200,
+    });
+    logger.onEvent({
+      type: "session.execution.succeeded",
+      data: { sessionID: "sess-1" },
+      created: 1250,
+    });
+
+    const events = readSessionEvents(tmpDir, "sess-1");
+    assert.deepStrictEqual(events.map((e) => e.event), ["step", "step", "message"]);
+    const msg = events[2]!;
+    assert.strictEqual(msg.messageID, "amsg-1");
+    assert.strictEqual(msg.role, "assistant");
+    assert.strictEqual(msg.modelID, "model-x");
+    assert.strictEqual(msg.providerID, "prov-x");
+    assert.strictEqual(msg.tokens?.input, 150);
+    assert.strictEqual(msg.tokens?.output, 50);
+    assert.strictEqual(msg.tokens?.reasoning, 5);
+    assert.strictEqual(msg.tokens?.cache.read, 15);
+    assert.strictEqual(msg.tokens?.cache.write, 1);
+    assert.ok(Math.abs((msg.cost ?? 0) - 0.003) < 1e-9);
+    assert.strictEqual(msg.finish, "stop");
+    assert.strictEqual(msg.timeCreated, 1000);
+    assert.strictEqual(msg.timeCompleted, 1200);
+  });
+
+  it("flushes a V2 message with error on execution.failed", () => {
+    const logger = createSessionLogger(tmpDir);
+
+    logger.onEvent({
+      type: "session.step.started",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", model: { id: "model-x", providerID: "prov-x" }, started: 1000 },
+      created: 1000,
+    });
+    logger.onEvent({
+      type: "session.step.ended",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", finish: "stop", cost: 0, tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } },
+      created: 1100,
+    });
+    logger.onEvent({
+      type: "session.execution.failed",
+      data: { sessionID: "sess-1", error: { name: "ProviderAuthError", data: { message: "401" } } },
+      created: 1150,
+    });
+
+    const events = readSessionEvents(tmpDir, "sess-1");
+    const msg = events.find((e) => e.event === "message");
+    assert.ok(msg);
+    assert.strictEqual(msg!.finish, "error");
+    assert.strictEqual(msg!.errorName, "ProviderAuthError");
+  });
+
+  it("logs V2 tool events with timing from input.started + success", () => {
+    const logger = createSessionLogger(tmpDir);
+
+    logger.onEvent({
+      type: "session.tool.input.started",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", id: "call_1", name: "search_semantic" },
+      created: 2000,
+    });
+    logger.onEvent({
+      type: "session.tool.success",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", id: "call_1", content: [], metadata: {}, executed: true },
+      created: 2150,
+    });
+    logger.onEvent({
+      type: "session.tool.input.started",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", id: "call_2", name: "read" },
+      created: 2200,
+    });
+    logger.onEvent({
+      type: "session.tool.failed",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", id: "call_2", error: { name: "ENOENT" } },
+      created: 2210,
+    });
+
+    const events = readSessionEvents(tmpDir, "sess-1");
+    assert.strictEqual(events.length, 2);
+    assert.strictEqual(events[0]!.tool, "search_semantic");
+    assert.strictEqual(events[0]!.toolStatus, "completed");
+    assert.strictEqual(events[0]!.toolDurationMs, 150);
+    assert.strictEqual(events[1]!.tool, "read");
+    assert.strictEqual(events[1]!.toolStatus, "error");
+    assert.strictEqual(events[1]!.toolTimeStart, 2200);
+  });
+
+  it("ignores V2 tool terminal events with no matching start", () => {
+    const logger = createSessionLogger(tmpDir);
+
+    logger.onEvent({
+      type: "session.tool.success",
+      data: { sessionID: "sess-1", id: "call_orphan" },
+      created: 3000,
+    });
+
+    assert.strictEqual(readSessionEvents(tmpDir, "sess-1").length, 0);
+  });
+
+  it("flushes the prior V2 message when a new assistant message starts", () => {
+    const logger = createSessionLogger(tmpDir);
+
+    logger.onEvent({
+      type: "session.step.started",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", started: 1000 },
+      created: 1000,
+    });
+    logger.onEvent({
+      type: "session.step.ended",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-1", finish: "stop", cost: 0.001, tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } },
+      created: 1100,
+    });
+    // No execution.succeeded (crash/retry) — next message must still land.
+    logger.onEvent({
+      type: "session.step.started",
+      data: { sessionID: "sess-1", assistantMessageID: "amsg-2", started: 2000 },
+      created: 2000,
+    });
+
+    const events = readSessionEvents(tmpDir, "sess-1");
+    const messages = events.filter((e) => e.event === "message");
+    assert.strictEqual(messages.length, 1);
+    assert.strictEqual(messages[0]!.messageID, "amsg-1");
+  });
+
+  it("ignores unrelated V2 events", () => {
+    const logger = createSessionLogger(tmpDir);
+
+    logger.onEvent({ type: "session.text.delta", data: { sessionID: "sess-1", assistantMessageID: "amsg-1", delta: "hi" }, created: 1000 });
+    logger.onEvent({ type: "session.usage.updated", data: { sessionID: "sess-1", cost: 0, tokens: {} }, created: 1000 });
+    logger.onEvent({ type: "session.step.started", data: { sessionID: "sess-1" }, created: 1000 });
+
+    assert.strictEqual(readSessionEvents(tmpDir, "sess-1").length, 0);
+  });
+
+  it("never throws on V2 malformed events", () => {
+    const logger = createSessionLogger(tmpDir);
+
+    assert.doesNotThrow(() => {
+      logger.onEvent({ type: "session.step.ended", data: {} });
+      logger.onEvent({ type: "session.tool.success", data: { sessionID: "s" } });
+      logger.onEvent({ type: "session.execution.succeeded", data: null as never });
+      logger.onEvent({ type: "session.step.started", data: { sessionID: "s", assistantMessageID: "m", model: "notanobject" } });
+    });
+  });
+
   it("never throws on malformed events", () => {
     const logger = createSessionLogger(tmpDir);
 

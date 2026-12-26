@@ -86,7 +86,7 @@ export function analyzeTokenUsage(storePath: string, sessionID: string): TokenAn
 
   // Group events by messageID
   const messageEvents = new Map<string, SessionEvent[]>();
-  const ragContextByMessage = new Map<string, SessionEvent>();
+  const ragContextEvents: SessionEvent[] = [];
   const toolCallsByMessage = new Map<string, SessionEvent[]>();
 
   for (const ev of events) {
@@ -98,12 +98,40 @@ export function analyzeTokenUsage(storePath: string, sessionID: string): TokenAn
     }
 
     if (ev.event === "rag.context") {
-      ragContextByMessage.set(mid, ev);
+      ragContextEvents.push(ev);
     }
 
     if (ev.event === "tool") {
       if (!toolCallsByMessage.has(mid)) toolCallsByMessage.set(mid, []);
       toolCallsByMessage.get(mid)!.push(ev);
+    }
+  }
+
+  // Pair `rag.context` events onto assistant messages. The producer (the
+  // chat.message hotkey-injection path) tags them with the USER message's id,
+  // while assistant messages carry their own id — an exact id join only works
+  // for logs that recorded the assistant id. Pair those first, then assign
+  // the rest positionally: an injection happens at submit time, BEFORE the
+  // message it informs is created, so walk assistant messages in creation
+  // order and take the oldest unpaired injection that predates each one.
+  const ragByMessageID = new Map<string, SessionEvent>();
+  const unpairedRag = [...ragContextEvents].sort((a, b) => a.ts - b.ts);
+  const takenRag = new Set<SessionEvent>();
+  for (const ev of unpairedRag) {
+    if (ev.messageID && messageEvents.has(ev.messageID) && !ragByMessageID.has(ev.messageID)) {
+      ragByMessageID.set(ev.messageID, ev);
+      takenRag.add(ev);
+    }
+  }
+  const assistantOrder = [...messageEvents.entries()]
+    .sort((a, b) => ((a[1][0]?.timeCreated ?? a[1][0]?.ts) ?? 0) - ((b[1][0]?.timeCreated ?? b[1][0]?.ts) ?? 0));
+  for (const [mid, msgEvents] of assistantOrder) {
+    if (ragByMessageID.has(mid)) continue;
+    const msgStart = msgEvents[0]?.timeCreated ?? msgEvents[0]?.ts ?? 0;
+    const next = unpairedRag.find((ev) => !takenRag.has(ev) && ev.ts <= msgStart);
+    if (next) {
+      ragByMessageID.set(mid, next);
+      takenRag.add(next);
     }
   }
 
@@ -121,7 +149,7 @@ export function analyzeTokenUsage(storePath: string, sessionID: string): TokenAn
 
   for (const [mid, msgEvents] of messageEvents) {
     const msgEvent = msgEvents[0]!; // Should be exactly one per messageID
-    const ragCtx = ragContextByMessage.get(mid);
+    const ragCtx = ragByMessageID.get(mid);
     const tools = toolCallsByMessage.get(mid) ?? [];
 
     const readCalls = tools.filter((t) => t.tool === "read").length;
@@ -135,7 +163,6 @@ export function analyzeTokenUsage(storePath: string, sessionID: string): TokenAn
 
     totalReadToolCalls += readCalls;
     totalRagToolCalls += ragCalls;
-    totalRagContextTokens += ragCtx?.ragContextTokens ?? 0;
     totalCost += msgEvent.cost ?? 0;
 
     breakdowns.push({
@@ -154,6 +181,10 @@ export function analyzeTokenUsage(storePath: string, sessionID: string): TokenAn
       responseTimeMs: timeDiff,
     });
   }
+
+  // The aggregate must not depend on pairing: every injected token counts,
+  // whether or not a matching assistant message event was recorded.
+  totalRagContextTokens = ragContextEvents.reduce((s, ev) => s + (ev.ragContextTokens ?? 0), 0);
 
   // Aggregate execution time and models
   const responseTimes = breakdowns.filter((b) => b.responseTimeMs > 0).map((b) => b.responseTimeMs);
