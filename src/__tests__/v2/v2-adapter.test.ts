@@ -332,3 +332,54 @@ describe("registerRagPluginV2 (resilience)", () => {
     assert.equal(disposeCalls, 1);
   });
 });
+
+describe("registerRagPluginV2 (compaction system prefix)", () => {
+  it("restores the exact RAG context prefix before a compaction request", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rag-v2-compaction-"));
+    const callbacks = new Map<string, (event: never) => Promise<void> | void>();
+    const ctx = {
+      location: { directory: dir },
+      options: {},
+      tool: { transform: async () => ({ dispose: async () => {} }), hook: async () => ({ dispose: async () => {} }) },
+      session: {
+        hook: async (name: string, callback: (event: never) => Promise<void> | void) => {
+          callbacks.set(name, callback);
+          return { dispose: async () => {} };
+        },
+      },
+      event: { subscribe: async function* () {} },
+    } as never;
+
+    const dispose = await registerRagPluginV2(ctx, async () => ({
+      "experimental.chat.system.transform": async (_input: unknown, output: { system: string[] }) => {
+        output.system.push("RAG guidance", "RAG memory");
+      },
+    }) as never);
+
+    const context = callbacks.get("context");
+    const compaction = callbacks.get("compaction");
+    assert.ok(context, "context hook should register");
+    assert.ok(compaction, "compaction hook should register");
+
+    const ordinary = { sessionID: "ses_compaction", system: [{ type: "text" as const, text: "base" }] };
+    await context(ordinary as never);
+    assert.deepEqual(ordinary.system.map((part) => part.text), ["RAG guidance", "RAG memory", "base"]);
+
+    const compacted = { sessionID: "ses_compaction", system: [{ type: "text" as const, text: "base" }] };
+    await compaction(compacted as never);
+    assert.deepEqual(compacted.system.map((part) => part.text), ["RAG guidance", "RAG memory", "base"]);
+
+    // A copied block is moved back to the prefix position, not duplicated.
+    const moved = {
+      sessionID: "ses_compaction",
+      system: [
+        { type: "text" as const, text: "base" },
+        { type: "text" as const, text: "RAG guidance" },
+        { type: "text" as const, text: "RAG memory" },
+      ],
+    };
+    await compaction(moved as never);
+    assert.deepEqual(moved.system.map((part) => part.text), ["RAG guidance", "RAG memory", "base"]);
+    await dispose();
+  });
+});

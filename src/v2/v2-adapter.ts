@@ -74,6 +74,10 @@ type V2SessionDomain = {
     name: "context",
     callback: (event: V2ContextHookEvent) => Promise<void> | void,
   ): Promise<V2Registration>;
+  hook(
+    name: "compaction",
+    callback: (event: V2CompactionHookEvent) => Promise<void> | void,
+  ): Promise<V2Registration>;
 };
 
 type V2EventDomain = {
@@ -341,6 +345,12 @@ type V2ContextHookEvent = {
   sessionID: string;
   agent?: string;
   tools?: Record<string, { description?: string; input?: unknown }>;
+  system: Array<{ type: "text"; text: string }>;
+};
+
+/** Mutable system prompt passed to OpenCode's compaction request. */
+type V2CompactionHookEvent = {
+  sessionID: string;
   system: Array<{ type: "text"; text: string }>;
 };
 
@@ -623,6 +633,10 @@ export async function registerRagPluginV2(
   const codemode = typeof ctx.options?.codemode === "boolean" ? ctx.options.codemode : false;
 
   const registrations: V2Registration[] = [];
+  // Context hooks prepend OpenCodeRAG guidance. Keep the last prefix per
+  // session so the separate compaction request receives the same system
+  // prefix and can continue the existing provider KV cache.
+  const systemPrefixes = new Map<string, Array<{ type: "text"; text: string }>>();
 
   // Best-effort registration: one failed capability logs and degrades — it
   // never rejects setup, because a rejected setup can stop the session.
@@ -751,9 +765,40 @@ export async function registerRagPluginV2(
           // Non-critical — must never throw
         }
         const lines = output.system ?? [];
+        if (event.sessionID && lines.length > 0) {
+          systemPrefixes.delete(event.sessionID);
+          systemPrefixes.set(event.sessionID, lines.map((text) => ({ type: "text", text })));
+          while (systemPrefixes.size > 128) {
+            systemPrefixes.delete(systemPrefixes.keys().next().value!);
+          }
+        }
         for (let i = lines.length - 1; i >= 0; i--) {
           event.system.unshift({ type: "text", text: lines[i]! });
         }
+      }),
+    );
+    void tryRegister(
+      "compaction system-prefix registration",
+      ctx.session.hook("compaction", async (event) => {
+        const prefix = systemPrefixes.get(event.sessionID);
+        if (!prefix?.length) return;
+
+        const matchesAt = (index: number): boolean =>
+          prefix.every((part, offset) => event.system[index + offset]?.text === part.text);
+        if (matchesAt(0)) return;
+
+        // OpenCode can retain a copied RAG block at another position. Move it
+        // to the prefix position used by ordinary requests instead of adding a
+        // duplicate and shifting the prompt cache again.
+        let found = -1;
+        for (let index = 0; index <= event.system.length - prefix.length; index++) {
+          if (matchesAt(index)) {
+            found = index;
+            break;
+          }
+        }
+        if (found >= 0) event.system.splice(found, prefix.length);
+        event.system.unshift(...prefix.map((part) => ({ ...part })));
       }),
     );
   }
@@ -880,6 +925,7 @@ export async function registerRagPluginV2(
     // Let in-flight registrations land first, then dispose everything —
     // a registration that resolved after setup() returned must not leak.
     await Promise.allSettled([...inFlight]);
+    systemPrefixes.clear();
     for (const registration of registrations.reverse()) {
       try {
         await registration.dispose();
