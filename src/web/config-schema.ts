@@ -165,6 +165,7 @@ export const SETTINGS_SECTIONS: SettingSection[] = [
         "mistral",
         "together",
         "fireworks",
+        "aiapi-network",
       ], {
         impact: "reindex",
         description: "Service that turns text into vectors. Ollama runs locally; the others are hosted APIs. Changing it requires a full re-index.",

@@ -30,7 +30,7 @@ export function createEmbedder(config: RagConfig): EmbeddingProvider {
   if (!supportsEmbedding(provider)) {
     throw new Error(
       `Provider "${provider}" does not support embeddings. ` +
-      "Use an embedding-capable provider (ollama, openai, cohere, nvidia, azure, mistral, together, fireworks).",
+      "Use an embedding-capable provider (ollama, openai, cohere, nvidia, azure, mistral, together, fireworks, aiapi-network).",
     );
   }
 

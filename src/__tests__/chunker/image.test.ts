@@ -366,6 +366,13 @@ describe("OpenAI image vision think handling", () => {
     assert.deepStrictEqual(captured.chat_template_kwargs, { enable_thinking: false });
   });
 
+  it("sends the OpenAI request for other OpenAI-compatible providers", async () => {
+    const { out, captured } = await describeWith({ provider: "aiapi-network", model: "glm-5.3-flash" });
+    assert.equal(out, "An image.");
+    assert.equal(captured.model, "glm-5.3-flash");
+    assert.equal(captured.messages[0].content[1].type, "image_url");
+  });
+
   it("omits chat_template_kwargs when think is not configured", async () => {
     const { captured } = await describeWith({});
     assert.equal("chat_template_kwargs" in captured, false);

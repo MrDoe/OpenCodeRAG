@@ -57,6 +57,21 @@ OpenCodeRAG supports three embedding providers, dispatched via the `EmbeddingPro
 }
 ```
 
+### AI API (aiapi.network)
+
+```json
+{
+  "embedding": {
+    "provider": "aiapi-network",
+    "baseUrl": "https://api.aiapi.network/v1",
+    "model": "text-embedding-3-small"
+  }
+}
+```
+
+- The key is read from `AIAPI_NETWORK_API_KEY` if `apiKey` is omitted ([create a key](https://aiapi.network/keys))
+- The same provider name and `baseUrl` work for `description` and `imageDescription`, for example with `glm-5.3-flash`
+
 ## Model Recommendations
 
 Based on CodeSearchNet benchmarks:

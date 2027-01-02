@@ -61,6 +61,19 @@ describe("createEmbedder", () => {
     assert.equal(embedder.name, "openai");
   });
 
+  it("creates an OpenAI-compatible provider for aiapi-network", () => {
+    const config = makeConfig({
+      embedding: {
+        provider: "aiapi-network",
+        baseUrl: "https://api.aiapi.network/v1",
+        model: "text-embedding-3-small",
+        apiKey: "test-key",
+      },
+    });
+    const embedder = createEmbedder(config);
+    assert.equal(embedder.name, "openai");
+  });
+
   it("throws for OpenAI provider without apiKey", () => {
     const config = makeConfig({
       embedding: {

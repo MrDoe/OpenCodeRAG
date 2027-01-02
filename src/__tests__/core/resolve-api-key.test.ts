@@ -86,6 +86,22 @@ describe("resolveApiKey (OpenCode auth store)", () => {
     }
   });
 
+  it("uses the aiapi-network key and not the OpenAI key for aiapi-network", () => {
+    const savedEnv = { openai: process.env.OPENAI_API_KEY, aiapi: process.env.AIAPI_NETWORK_API_KEY };
+    process.env.OPENAI_API_KEY = "openai-key";
+    process.env.AIAPI_NETWORK_API_KEY = "aiapi-key";
+    try {
+      const cfg = makeConfig({ provider: "aiapi-network", model: "glm-5.3-flash" });
+      resolveApiKey(cfg);
+      assert.equal((cfg.imageDescription as any).onDemand.apiKey, "aiapi-key");
+    } finally {
+      if (savedEnv.openai === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = savedEnv.openai;
+      if (savedEnv.aiapi === undefined) delete process.env.AIAPI_NETWORK_API_KEY;
+      else process.env.AIAPI_NETWORK_API_KEY = savedEnv.aiapi;
+    }
+  });
+
   it("prefers a worktree OpenCode config key over auth.json", () => {
     writeAuth({ "opencode-go": { type: "api", key: "from-auth" } });
     const worktree = mkdtempSync(join(tmpdir(), "opencode-rag-worktree-"));
