@@ -89,6 +89,12 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
     supportsEmbedding: true,
     supportsChat: false,
   },
+  "aiapi-network": {
+    defaultBaseUrl: "https://api.aiapi.network/v1",
+    apiKeyEnvVar: "AIAPI_NETWORK_API_KEY",
+    supportsEmbedding: true,
+    supportsChat: true,
+  },
 };
 
 /** Look up default configuration for a named provider. Returns undefined for unknown providers. */
@@ -106,6 +112,7 @@ const OPENAI_COMPATIBLE_PROVIDERS = new Set([
   "groq",
   "deepseek",
   "fireworks",
+  "aiapi-network",
 ]);
 
 /** Check whether a given provider uses an OpenAI-compatible API format. */

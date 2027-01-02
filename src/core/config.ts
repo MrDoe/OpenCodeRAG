@@ -1456,7 +1456,7 @@ export function validateConfig(config: RagConfig): ConfigValidationResult {
     }
   }
 
-  const KNOWN_EMBEDDING_PROVIDERS = new Set(["ollama", "openai", "cohere", "nvidia", "azure", "mistral", "together", "groq", "deepseek", "fireworks"]);
+  const KNOWN_EMBEDDING_PROVIDERS = new Set(["ollama", "openai", "cohere", "nvidia", "azure", "mistral", "together", "groq", "deepseek", "fireworks", "aiapi-network"]);
   if (!KNOWN_EMBEDDING_PROVIDERS.has(config.embedding.provider)) {
     warnings.push(`embedding.provider "${config.embedding.provider}" — unknown provider`);
   }
@@ -1702,7 +1702,7 @@ export function validateConfig(config: RagConfig): ConfigValidationResult {
   }
 
   if (config.description) {
-    const KNOWN_DESCRIPTION_PROVIDERS = new Set(["ollama", "openai", "anthropic", "google"]);
+    const KNOWN_DESCRIPTION_PROVIDERS = new Set(["ollama", "openai", "anthropic", "google", "aiapi-network"]);
     if (!KNOWN_DESCRIPTION_PROVIDERS.has(config.description.provider)) {
       warnings.push(`description.provider "${config.description.provider}" — unknown provider`);
     }

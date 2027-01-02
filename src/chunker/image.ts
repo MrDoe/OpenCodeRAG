@@ -7,6 +7,7 @@ import { normalizeKeepAlive } from "../core/ollama.js";
 import { postJson } from "../embedder/http.js";
 import { getCurrentVersion } from "../core/version-check.js";
 import { isZenProvider, resolveZenBaseUrl } from "../core/zen.js";
+import { isOpenAiCompatible } from "../core/provider-defaults.js";
 import { uuid } from "./uuid.js";
 
 const MAX_CHUNK_CHARS = 4000;
@@ -450,7 +451,7 @@ export function resolveOnDemandImageConfig(
  * implementation based on the `provider` field in the config.
  * @param config - The image description configuration.
  * @returns A provider instance for the configured vision backend.
- * @throws If `provider` is `"openai"` or `"anthropic"` but no `apiKey` is provided.
+ * @throws If `provider` is `"anthropic"` or OpenAI-compatible but no `apiKey` is provided.
  */
 export function createImageVisionProvider(config: ImageDescriptionConfig): ImageVisionProvider {
   if (config.provider === "anthropic") {
@@ -462,9 +463,9 @@ export function createImageVisionProvider(config: ImageDescriptionConfig): Image
   if (config.provider === "google") {
     return new GeminiImageVisionProvider(config);
   }
-  if (config.provider === "openai") {
+  if (isOpenAiCompatible(config.provider)) {
     if (!config.apiKey) {
-      throw new Error("OpenAI image provider requires an apiKey");
+      throw new Error(`${config.provider} image provider requires an apiKey`);
     }
     return new OpenAIImageVisionProvider(config);
   }

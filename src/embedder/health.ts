@@ -198,7 +198,7 @@ async function checkVisionModel(
 
 /** Check whether a provider name matches a known OpenAI-compatible provider. */
 function isOpenAiCompatible(provider: string): boolean {
-  const openaiCompatible = new Set(["openai", "nvidia", "azure", "mistral", "together", "fireworks"]);
+  const openaiCompatible = new Set(["openai", "nvidia", "azure", "mistral", "together", "fireworks", "aiapi-network"]);
   return openaiCompatible.has(provider);
 }
 

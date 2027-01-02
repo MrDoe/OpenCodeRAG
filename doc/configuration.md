@@ -262,7 +262,7 @@ Controls LLM-based description generation for code chunks.
 | Option | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Enable description-based embedding. Disable to embed raw code. |
-| `provider` | `"ollama"` | LLM provider (`"ollama"`, `"openai"`, `"anthropic"`, `"gemini"`) |
+| `provider` | `"ollama"` | LLM provider (`"ollama"`, `"openai"`, `"anthropic"`, `"gemini"`, `"aiapi-network"`) |
 | `model` | `"qwen2.5:3b"` | Model for description generation |
 | `systemPrompt` | *(see above)* | Customizable prompt for the LLM. **Keep it brief** — the prompt caps output length, and output tokens are the dominant cost of the description phase. A one-sentence (≤ 20 word) instruction roughly halves generation time and improves batch-format adherence on small models. Changing it re-describes files (it is part of the manifest fingerprint). |
 | `timeoutMs` | `60000` | Timeout per LLM call |
@@ -308,7 +308,7 @@ Controls image-to-text description generation via vision-capable LLMs. Enabled b
 | Option | Default | Description |
 |--------|---------|-------------|
 | `enabled` | `true` | Enable image description indexing. Defaults to `true`; `setup` writes `false` when the vision model is skipped |
-| `provider` | `"ollama"` | Vision provider: `"ollama"`, `"openai"`, `"anthropic"`, `"gemini"`, `"opencode"`, `"opencode-go"` |
+| `provider` | `"ollama"` | Vision provider: `"ollama"`, `"openai"`, `"anthropic"`, `"gemini"`, `"opencode"`, `"opencode-go"`, `"aiapi-network"` |
 | `baseUrl` | `http://127.0.0.1:11434/api` | Provider API endpoint |
 | `apiKey` | `null` | API key; auto-resolved from env vars, OpenCode provider config, or the OpenCode auth store (`~/.local/share/opencode/auth.json`) |
 | `model` | `"minicpm-v4.6"` | Vision model name |
